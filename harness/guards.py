@@ -138,7 +138,43 @@ _SQL_TOOL_NAMES: frozenset[str] = frozenset(
 
 #: Mutating or unsafe SQL keywords blocked in read-only SQL tool calls.
 _UNSAFE_SQL_KEYWORD_RE = re.compile(
-    r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|ATTACH|COPY|PRAGMA|INSTALL|LOAD)\b",
+    r"\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|ATTACH|COPY|PRAGMA|INSTALL|LOAD|MERGE)\b",
+    re.IGNORECASE,
+)
+_SQL_SELECT_INTO_RE = re.compile(
+    r"\bSELECT\b[\s\S]*?\bINTO\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?(?:TABLE\s+)?[A-Za-z_][\w.]*",
+    re.IGNORECASE,
+)
+_SQL_LOCKING_CLAUSE_RE = re.compile(
+    r"\bFOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)\b",
+    re.IGNORECASE,
+)
+_SAFE_PG_FUNCTIONS: frozenset[str] = frozenset(
+    {"pg_typeof", "pg_column_size", "pg_size_pretty"}
+)
+_UNSAFE_SQL_FUNC_RE = re.compile(
+    r"\b(setval|nextval|currval|lastval|set_config|query_to_xml\w*|cursor_to_xml\w*|dblink\w*|lo_\w+|pg_\w+)\s*\(",
+    re.IGNORECASE,
+)
+_SQL_INSPECT_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "describe_table",
+        "list_tables",
+        "adhoc_catalog",
+        "get_metric_lineage",
+        "metricflow_catalog",
+    }
+)
+_SQL_CTE_NAME_RE = re.compile(
+    r"(?:\bWITH(?:\s+RECURSIVE)?|,)\s*([A-Za-z_][\w]*)\s*(?:\([^)]*\)\s*)?\bAS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\(",
+    re.IGNORECASE,
+)
+_SQL_PAREN_FROM_RE = re.compile(
+    r"\b(?:EXTRACT|TRIM|SUBSTRING)\s*\([^()]*\)",
+    re.IGNORECASE,
+)
+_SQL_TABLE_EXTRACT_RE = re.compile(
+    r"\b(?:FROM|JOIN)\s+(?:LATERAL\s+|ONLY\s+)?([A-Za-z_][\w.]*)(?!\s*\()",
     re.IGNORECASE,
 )
 
@@ -1797,13 +1833,73 @@ def check_egress_payload(
     return violations
 
 
+def _extract_sql_table_refs(masked_sql: str) -> list[str]:
+    """Extract referenced FROM/JOIN table identifiers, excluding CTE aliases."""
+    cte_names = {m.group(1).lower() for m in _SQL_CTE_NAME_RE.finditer(masked_sql)}
+    cleaned = _SQL_PAREN_FROM_RE.sub(" ", masked_sql)
+    refs: list[str] = []
+    seen: set[str] = set()
+    for match in _SQL_TABLE_EXTRACT_RE.finditer(cleaned):
+        ref = match.group(1)
+        ref_low = ref.lower()
+        if ref_low in cte_names or ref_low in {"lateral", "only"}:
+            continue
+        if ref_low not in seen:
+            seen.add(ref_low)
+            refs.append(ref)
+    return refs
+
+
+def _inspect_message_text(message: Mapping[str, Any]) -> str:
+    """Extract plain text from a tool result message for prior-inspection tracking."""
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts)
+    return ""
+
+
 def check_readonly_sql_tool_calls(
     messages: Iterable[Mapping[str, Any]] | None,
+    *,
+    known_tables: Iterable[str] | None = None,
+    require_prior_inspect: bool = False,
 ) -> list[str]:
-    """Inspect assistant SQL tool calls for mutating keywords, `;` injection, and syntax errors."""
+    """Inspect assistant SQL tool calls for mutating/side-effect SQL, unknown tables, and uninspected tables."""
+    known_map: dict[str, str] | None = None
+    known_candidates: list[str] = []
+    if known_tables is not None:
+        known_map = {
+            t.strip().lower(): t.strip()
+            for t in known_tables
+            if isinstance(t, str) and t.strip()
+        }
+        known_candidates = sorted(known_map.keys())
+
+    inspect_call_ids: set[str] = set()
+    inspected_chunks: list[str] = []
     violations: list[str] = []
+
     for message in messages or []:
-        if not (isinstance(message, Mapping) and message.get("role") == "assistant"):
+        if not isinstance(message, Mapping):
+            continue
+        role = message.get("role")
+        if role == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            tool_msg_name = str(message.get("name") or "")
+            if call_id in inspect_call_ids or tool_msg_name in _SQL_INSPECT_TOOL_NAMES:
+                text = _inspect_message_text(message)
+                if text:
+                    inspected_chunks.append(text)
+            continue
+        if role != "assistant":
             continue
         tool_calls = message.get("tool_calls")
         if not isinstance(tool_calls, list):
@@ -1814,6 +1910,14 @@ def check_readonly_sql_tool_calls(
             function = call.get("function")
             function = function if isinstance(function, Mapping) else {}
             tool_name = str(function.get("name") or call.get("name") or "")
+            if tool_name in _SQL_INSPECT_TOOL_NAMES:
+                call_id = call.get("id")
+                if call_id:
+                    inspect_call_ids.add(str(call_id))
+                raw_args = function.get("arguments")
+                if isinstance(raw_args, str) and raw_args.strip():
+                    inspected_chunks.append(raw_args)
+                continue
             if tool_name not in _SQL_TOOL_NAMES:
                 continue
             args = _parse_tool_arguments(function.get("arguments"))
@@ -1835,8 +1939,69 @@ def check_readonly_sql_tool_calls(
                     violations.append(
                         f"unsafe SQL keyword {kw} in {tool_name}"
                     )
+            if _SQL_SELECT_INTO_RE.search(masked):
+                violations.append(
+                    f"unsafe SELECT INTO statement in {tool_name}"
+                )
+            seen_locks: set[str] = set()
+            for match in _SQL_LOCKING_CLAUSE_RE.finditer(masked):
+                clause = " ".join(match.group(0).upper().split())
+                if clause not in seen_locks:
+                    seen_locks.add(clause)
+                    violations.append(
+                        f"unsafe locking clause {clause} in {tool_name}"
+                    )
+            seen_funcs: set[str] = set()
+            for match in _UNSAFE_SQL_FUNC_RE.finditer(masked):
+                fn = match.group(1).lower()
+                if fn in _SAFE_PG_FUNCTIONS or fn in seen_funcs:
+                    continue
+                seen_funcs.add(fn)
+                violations.append(
+                    f"unsafe SQL function {fn} in {tool_name}"
+                )
             for syntax_err in check_sql_syntax(sql, filename=tool_name):
                 violations.append(f"invalid SQL syntax in {tool_name}: {syntax_err}")
+
+            if known_map is not None or require_prior_inspect:
+                table_refs = _extract_sql_table_refs(masked)
+                if known_map is not None:
+                    for ref in table_refs:
+                        ref_low = ref.lower()
+                        stem_low = ref_low.rsplit(".", 1)[-1]
+                        if ref_low not in known_map and stem_low not in known_map:
+                            matches = difflib.get_close_matches(
+                                ref_low, known_candidates, n=3, cutoff=0.5
+                            )
+                            if not matches and "." in ref_low:
+                                matches = difflib.get_close_matches(
+                                    stem_low, known_candidates, n=3, cutoff=0.5
+                                )
+                            if matches:
+                                suggestions = ", ".join(known_map[m] for m in matches)
+                                violations.append(
+                                    f"unknown table '{ref}' in {tool_name}; closest known tables: {suggestions}"
+                                )
+                            else:
+                                violations.append(
+                                    f"unknown table '{ref}' in {tool_name}"
+                                )
+                if require_prior_inspect and table_refs:
+                    inspected_blob = "\n".join(inspected_chunks)
+                    for ref in table_refs:
+                        ref_low = ref.lower()
+                        stem_low = ref_low.rsplit(".", 1)[-1]
+                        found = bool(
+                            re.search(rf"\b{re.escape(ref_low)}\b", inspected_blob, re.IGNORECASE)
+                        )
+                        if not found and "." in ref_low:
+                            found = bool(
+                                re.search(rf"\b{re.escape(stem_low)}\b", inspected_blob, re.IGNORECASE)
+                            )
+                        if not found:
+                            violations.append(
+                                f"uninspected table '{ref}' in {tool_name}; inspect schema/catalog first"
+                            )
     return violations
 
 

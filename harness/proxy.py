@@ -105,7 +105,9 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
     def __init__(self, gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=300, default_model=None,
                  reasoning_max_tokens=None, allowed_files=None, health_store=None, tracer=None,
                  allowed_models: Iterable[str] | None = None, enforce_egress_guard: bool = False,
-                 enforce_readonly_sql: bool = False, host: str = '127.0.0.1', port: int = 0,
+                 enforce_readonly_sql: bool = False, known_tables: Iterable[str] | None = None,
+                 require_prior_inspect: bool = False, dbt_workspace: str | Path | None = None,
+                 host: str = '127.0.0.1', port: int = 0,
                  upstream_mode: str = 'openrouter', fallback_teacher_model: str | None = None,
                  max_context_tokens: int | None = None,
                  sml_results_dir: str | Path | None = None):
@@ -118,6 +120,21 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         self.allowed_models = list(allowed_models) if allowed_models is not None else None
         self.enforce_egress_guard = bool(enforce_egress_guard)
         self.enforce_readonly_sql = bool(enforce_readonly_sql)
+        if known_tables is not None:
+            self.known_tables: set[str] | None = {
+                str(t).strip() for t in known_tables if str(t).strip()
+            }
+        elif dbt_workspace is not None:
+            from .sandbox import _build_dbt_models_index
+
+            sql_by_stem, _ = _build_dbt_models_index(
+                Path(dbt_workspace),
+                [Path(p) for p in self.allowed_files],
+            )
+            self.known_tables = set(sql_by_stem.keys()) if sql_by_stem else None
+        else:
+            self.known_tables = None
+        self.require_prior_inspect = bool(require_prior_inspect)
         if upstream_mode not in ('openrouter', 'vllm', 'openai', 'llamacpp'):
             raise ValueError(f'unsupported upstream_mode: {upstream_mode!r}')
         self.upstream_mode = upstream_mode
@@ -431,7 +448,11 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             messages = payload.get('messages') if isinstance(payload, dict) else None
             notices = []
             if self.server.enforce_readonly_sql and isinstance(messages, list):
-                if sql_errors := check_readonly_sql_tool_calls(messages):
+                if sql_errors := check_readonly_sql_tool_calls(
+                    messages,
+                    known_tables=self.server.known_tables,
+                    require_prior_inspect=self.server.require_prior_inspect,
+                ):
                     notices.append(' '.join(f'[SQL GUARD ERROR: {err} — use read-only SELECT queries only]'
                                             for err in sql_errors))
                     self.server.tracer.record_span('guard.readonly_sql', kind='GUARDRAIL', status='ERROR',
@@ -928,7 +949,9 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                      reasoning_max_tokens=None, allowed_files=None,
                      health_store: ProviderHealthStore | None = None, tracer: HarnessTracer | None = None,
                      allowed_models: Iterable[str] | None = None, enforce_egress_guard: bool = False,
-                     enforce_readonly_sql: bool = False, host: str = '127.0.0.1', port: int = 0,
+                     enforce_readonly_sql: bool = False, known_tables: Iterable[str] | None = None,
+                     require_prior_inspect: bool = False, dbt_workspace: str | Path | None = None,
+                     host: str = '127.0.0.1', port: int = 0,
                      upstream_mode: str = 'openrouter', fallback_teacher_model: str | None = None,
                      max_context_tokens: int | None = None,
                      sml_results_dir: str | Path | None = None):
@@ -936,7 +959,9 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                                default_model=default_model, reasoning_max_tokens=reasoning_max_tokens,
                                allowed_files=allowed_files, health_store=health_store, tracer=tracer,
                                allowed_models=allowed_models, enforce_egress_guard=enforce_egress_guard,
-                               enforce_readonly_sql=enforce_readonly_sql, host=host, port=int(port),
+                               enforce_readonly_sql=enforce_readonly_sql, known_tables=known_tables,
+                               require_prior_inspect=require_prior_inspect, dbt_workspace=dbt_workspace,
+                               host=host, port=int(port),
                                upstream_mode=upstream_mode, fallback_teacher_model=fallback_teacher_model,
                                max_context_tokens=max_context_tokens,
                                sml_results_dir=sml_results_dir)

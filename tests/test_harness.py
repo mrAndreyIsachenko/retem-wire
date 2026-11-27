@@ -2277,6 +2277,143 @@ class TestEgressAndSqlGuards(HarnessTestCase):
         self.assertTrue(any('unsafe SQL keyword DROP' in v for v in violations), violations)
         self.assertTrue(any('trailing comma before FROM' in v for v in violations), violations)
 
+    def test_check_readonly_sql_hardened_cte_locking_and_pg_funcs(self):
+        safe_msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 's1', 'function': {'name': 'query_warehouse', 'arguments': json.dumps({
+                    'sql': (
+                        'WITH recent AS (SELECT id, pg_typeof(id) AS t, '
+                        'pg_size_pretty(pg_column_size(id)) AS sz '
+                        'FROM orders WHERE EXTRACT(DAY FROM created_at) > 1) '
+                        'SELECT * FROM recent'
+                    )
+                })}},
+            ]},
+        ]
+        self.assertEqual(check_readonly_sql_tool_calls(safe_msgs), [])
+
+        cte_mutating = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'c1', 'function': {'name': 'sql_query', 'arguments': json.dumps({
+                    'sql': 'WITH deleted AS (DELETE FROM orders RETURNING id) SELECT * FROM deleted'
+                })}},
+                {'id': 'c2', 'function': {'name': 'sql_query', 'arguments': json.dumps({
+                    'sql': 'WITH merged AS (MERGE INTO orders o USING src s ON o.id = s.id WHEN MATCHED THEN DELETE) SELECT * FROM merged'
+                })}},
+                {'id': 'c3', 'function': {'name': 'sql_query', 'arguments': json.dumps({
+                    'sql': 'SELECT id INTO temp_orders FROM orders'
+                })}},
+                {'id': 'c4', 'function': {'name': 'sql_query', 'arguments': json.dumps({
+                    'sql': 'SELECT id FROM orders FOR NO KEY UPDATE'
+                })}},
+                {'id': 'c5', 'function': {'name': 'sql_query', 'arguments': json.dumps({
+                    'sql': 'SELECT id FROM orders FOR SHARE'
+                })}},
+            ]},
+        ]
+        violations = check_readonly_sql_tool_calls(cte_mutating)
+        self.assertTrue(any('unsafe SQL keyword DELETE' in v for v in violations), violations)
+        self.assertTrue(any('unsafe SQL keyword MERGE' in v for v in violations), violations)
+        self.assertTrue(any('SELECT INTO' in v for v in violations), violations)
+        self.assertTrue(any('FOR NO KEY UPDATE' in v for v in violations), violations)
+        self.assertTrue(any('FOR SHARE' in v for v in violations), violations)
+
+        unsafe_funcs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'f1', 'function': {'name': 'execute_sql', 'arguments': json.dumps({
+                    'sql': "SELECT nextval('orders_id_seq'), set_config('role', 'admin', false), pg_terminate_backend(1), dblink_connect('x'), lo_import('/etc/passwd'), query_to_xml('SELECT 1', false, true, '')"
+                })}},
+            ]},
+        ]
+        func_violations = check_readonly_sql_tool_calls(unsafe_funcs)
+        for fn in ('nextval', 'set_config', 'pg_terminate_backend', 'dblink_connect', 'lo_import', 'query_to_xml'):
+            self.assertTrue(any(f'unsafe SQL function {fn}' in v for v in func_violations), (fn, func_violations))
+
+    def test_check_readonly_sql_known_tables_and_prior_inspect(self):
+        known = {'orders', 'order_items', 'order_refunds', 'users'}
+        msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'q1', 'function': {'name': 'query_warehouse', 'arguments': json.dumps({
+                    'sql': (
+                        'WITH recent_orders AS (SELECT id FROM orders) '
+                        'SELECT * FROM recent_orders JOIN ordrs ON recent_orders.id = ordrs.id'
+                    )
+                })}},
+            ]},
+        ]
+        table_violations = check_readonly_sql_tool_calls(msgs, known_tables=known)
+        self.assertEqual(len(table_violations), 1, table_violations)
+        self.assertIn("unknown table 'ordrs'", table_violations[0])
+        self.assertIn('orders', table_violations[0])
+
+        uninspected_msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'q2', 'function': {'name': 'query_warehouse', 'arguments': json.dumps({
+                    'sql': 'SELECT * FROM orders JOIN users ON orders.user_id = users.id'
+                })}},
+            ]},
+        ]
+        inspect_violations = check_readonly_sql_tool_calls(uninspected_msgs, require_prior_inspect=True)
+        self.assertTrue(any("uninspected table 'orders'" in v for v in inspect_violations), inspect_violations)
+        self.assertTrue(any("uninspected table 'users'" in v for v in inspect_violations), inspect_violations)
+
+        inspected_msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'i1', 'function': {'name': 'describe_table', 'arguments': json.dumps({'table': 'orders'})}},
+                {'id': 'i2', 'function': {'name': 'list_tables', 'arguments': json.dumps({})}},
+            ]},
+            {'role': 'tool', 'tool_call_id': 'i1', 'content': 'orders(id int, user_id int)'},
+            {'role': 'tool', 'tool_call_id': 'i2', 'content': '["orders", "users"]'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'q3', 'function': {'name': 'query_warehouse', 'arguments': json.dumps({
+                    'sql': 'WITH o AS (SELECT * FROM orders) SELECT * FROM o JOIN users ON o.user_id = users.id'
+                })}},
+            ]},
+        ]
+        self.assertEqual(check_readonly_sql_tool_calls(inspected_msgs, require_prior_inspect=True), [])
+
+    def test_proxy_readonly_sql_dbt_workspace_and_prior_inspect(self):
+        dbt_dir = self.path('dbt_proj')
+        os.makedirs(os.path.join(dbt_dir, 'models'), exist_ok=True)
+        with open(os.path.join(dbt_dir, 'models', 'orders.sql'), 'w') as fh:
+            fh.write('SELECT 1 AS id')
+        with open(os.path.join(dbt_dir, 'models', 'users.sql'), 'w') as fh:
+            fh.write('SELECT 1 AS id')
+
+        upstream, captured = _scripted_upstream([{'status': 200}])
+        proxy = OpenRouterGuardProxy(
+            lambda: None,
+            upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+            allowed_models=[GLM],
+            enforce_readonly_sql=True,
+            dbt_workspace=dbt_dir,
+            require_prior_inspect=True,
+        )
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({
+                'model': GLM,
+                'messages': [
+                    {'role': 'user', 'content': 'query'},
+                    {'role': 'assistant', 'tool_calls': [
+                        {'id': 's1', 'function': {'name': 'sql_query',
+                                                  'arguments': json.dumps({'sql': 'SELECT * FROM ordrs'})}}]},
+                    {'role': 'tool', 'tool_call_id': 's1', 'content': 'err'},
+                ],
+            }).encode()
+            status = _post_chat(proxy.base_url, body)
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            upstream.shutdown(); upstream.server_close()
+
+        self.assertEqual(status, 200)
+        self.assertEqual(len(captured), 1)
+        notice = captured[0]['messages'][-1]['content']
+        self.assertIn('[SQL GUARD ERROR:', notice)
+        self.assertIn("unknown table 'ordrs'", notice)
+        self.assertIn('orders', notice)
+        self.assertIn("uninspected table 'ordrs'", notice)
+
     def test_semantic_oscillation_in_detect_duplicate_tool_calls(self):
         table_oscillation = [
             {'role': 'user', 'content': 'inspect orders'},
