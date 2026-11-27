@@ -1725,11 +1725,17 @@ def _strip_sql_comments_and_strings(text: str) -> str:
     return "".join(chars)
 
 
+#: Serialized size (bytes) above which the proxy runs pre-compaction passes.
+EGRESS_COMPACT_TRIGGER_BYTES = 262_144
+#: Hard cap on the serialized egress payload accepted by the guard.
+MAX_EGRESS_PAYLOAD_BYTES = 786_432
+
+
 def check_egress_payload(
     payload: Mapping[str, Any],
     *,
     allowed_models: Iterable[str] | None = None,
-    max_payload_bytes: int = 262_144,
+    max_payload_bytes: int = MAX_EGRESS_PAYLOAD_BYTES,
 ) -> list[str]:
     """Validate an outbound LLM request payload before it leaves the local proxy.
 
@@ -4339,6 +4345,7 @@ def compact_stale_reads(
                 protected_set.add(os.path.realpath(raw))
     call_map: dict[str, tuple[str, str]] = {}
     last_edit_idx: dict[str, int] = {}
+    last_read_idx: dict[str, int] = {}
     for index, message in enumerate(messages):
         if not isinstance(message, dict):
             continue
@@ -4349,6 +4356,8 @@ def compact_stale_reads(
             lowered = tool_name.lower()
             if file_path and any(marker in lowered for marker in _STALE_EDIT_MARKERS):
                 last_edit_idx[file_path] = index
+            if file_path and any(marker in lowered for marker in _STALE_READ_MARKERS):
+                last_read_idx[os.path.realpath(file_path)] = index
     if not last_edit_idx:
         return (messages, 0)
     recent_floor = len(messages) - max(keep_recent_turns, 0)
@@ -4367,7 +4376,11 @@ def compact_stale_reads(
         if protected_set:
             for candidate in (file_path, os.path.abspath(file_path), os.path.realpath(file_path)):
                 if candidate in protected_set:
-                    return None
+                    # Only the newest read of a protected file stays protected;
+                    # older duplicate reads before last_edit_idx are compacted.
+                    if index >= last_read_idx.get(os.path.realpath(file_path), index):
+                        return None
+                    break
         return file_path
 
     # First pass: collect candidates without mutating anything, so the whole
@@ -4548,7 +4561,34 @@ def compact_context_window(
         return False
 
     candidate_idx = list(range(start_idx, max(start_idx, end_idx)))
-    protected_idx = {i for i in candidate_idx if _msg_is_protected(working[i])}
+    # Keep only the LATEST read message per protected file: older duplicate
+    # reads of protected files are compacted in Pass 1 while the newest read
+    # of each protected file stays protected until Pass 2.
+    latest_protected_idx_by_key: dict[str, int] = {}
+    if protected_norm or protected_basenames:
+        for i in candidate_idx:
+            if not _msg_is_protected(working[i]):
+                continue
+            msg = working[i]
+            key: str | None = None
+            if msg.get("role") == "tool":
+                key = call_paths.get(msg.get("tool_call_id"))
+            else:
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                            key = call_paths.get(block.get("tool_use_id"))
+                            if key:
+                                break
+            if key:
+                norm_key = os.path.realpath(key) if os.path.exists(key) else os.path.basename(key)
+                prev = latest_protected_idx_by_key.get(norm_key)
+                if prev is None or i > prev:
+                    latest_protected_idx_by_key[norm_key] = i
+    protected_idx = {
+        i for i in candidate_idx if i in set(latest_protected_idx_by_key.values())
+    }
 
     def _run_compaction_pass(skip_protected: bool) -> None:
         nonlocal truncated_messages, current_tokens, working
@@ -4655,11 +4695,51 @@ def compact_context_window(
     }
 
 
+def strip_stale_reasoning_blocks(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_assistants: int = 1,
+) -> tuple[list[dict[str, Any]], int]:
+    """Drop reasoning payloads from older assistant messages.
+
+    Keeps the last ``max(0, keep_recent_assistants)`` assistant messages
+    untouched; for earlier assistant messages removes ``reasoning``,
+    ``reasoning_details``, and ``encrypted_content`` keys when present.
+    Messages are shallow-copied only when modified. Returns
+    ``(messages, stripped_count)``; returns the original list unchanged when
+    nothing was stripped.
+    """
+    if not isinstance(messages, list):
+        return messages, 0
+    assistant_idx = [
+        i for i, m in enumerate(messages)
+        if isinstance(m, dict) and m.get("role") == "assistant"
+    ]
+    if not assistant_idx:
+        return messages, 0
+    keep_from = assistant_idx[-max(0, keep_recent_assistants)] if max(0, keep_recent_assistants) else None
+    stripped = 0
+    new_messages = messages
+    for i in assistant_idx:
+        if keep_from is not None and i >= keep_from:
+            break
+        msg = messages[i]
+        drop_keys = [k for k in ("reasoning", "reasoning_details", "encrypted_content") if k in msg]
+        if not drop_keys:
+            continue
+        if new_messages is messages:
+            new_messages = list(messages)
+        new_messages[i] = {k: v for k, v in msg.items() if k not in drop_keys}
+        stripped += 1
+    return new_messages, stripped
+
+
 def enforce_context_budget(
     payload: dict[str, Any],
     max_tokens: int = 16_000,
     *,
     keep_recent_turns: int = 1,
+    protected_files: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """H-81(b): shrink an oversized outbound payload's context before egress.
 
@@ -4680,12 +4760,15 @@ def enforce_context_budget(
         keep_recent_turns=keep_recent_turns,
         min_chars=256,
         min_total_saved_chars=256,
+        protected_files=protected_files,
     )
     if compacted is not messages:
         payload["messages"] = compacted
         messages = compacted
     if estimate_messages_tokens(messages) > max_tokens:
-        compacted, _stats = compact_context_window(messages, max_context_tokens=max_tokens)
+        compacted, _stats = compact_context_window(
+            messages, max_context_tokens=max_tokens, protected_files=protected_files
+        )
         payload["messages"] = compacted
     return payload
 

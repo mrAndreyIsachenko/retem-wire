@@ -1982,6 +1982,48 @@ class TestFinopsAndSandboxUnit(HarnessTestCase):
             self.assertAlmostEqual(rec2['cost'], 0.042)
             self.assertAlmostEqual(resolved_cost(res2_path, res2), 0.042)
 
+    def test_finops_micro_repair_session_id_reconciliation(self):
+        def stub_fetch(gid):
+            return {
+                'id': gid,
+                'finish_reason': 'stop',
+                'total_cost': 0.042,
+                'native_tokens_prompt': 100,
+                'native_tokens_completion': 50,
+                'tokens_prompt': 100,
+                'tokens_completion': 50,
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, 'opencode.db')
+            self._init_db(db_path)
+            run = os.path.join(tmp, 'runs', 'run-mr')
+            os.makedirs(run)
+            result = {'task_id': 't-mr', 'session_id': 'ses_main',
+                      'micro_repair_session_id': 'ses_mr',
+                      'status': 'blocked', 'cost': None, 'observed_cost': 0.0}
+            with open(os.path.join(run, 'result.json'), 'w') as fh:
+                json.dump(result, fh)
+            with open(os.path.join(run, 'requests.json'), 'w') as fh:
+                json.dump({
+                    'session_id': 'ses_mr',
+                    'requests': [{
+                        'ordinal': 1,
+                        'state': 'finished',
+                        'cost': None,
+                        'provider_request_ids': ['gen-mr1'],
+                    }],
+                }, fh)
+
+            evidence = build_unexposed_settlement_evidence(
+                run, verified_by='unit-test', mapping_source='unit-test')
+            self.assertEqual(evidence['session_id'], 'ses_mr')
+            rec = reconcile_run(run, evidence, fetch=stub_fetch, state=tmp, db=db_path)
+            self.assertEqual(rec['schema'], 'verified_billing.v1')
+            self.assertAlmostEqual(rec['cost'], 0.042)
+            self.assertAlmostEqual(resolved_cost(
+                os.path.join(run, 'result.json'), result), 0.042)
+
     def test_finops_locks_exclusive_and_contention(self):
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, 'a.py')
@@ -9742,6 +9784,171 @@ class H81EgressTests(unittest.TestCase):
         self.assertTrue(res_legit["ok"])
         self.assertEqual(res_legit["blocking_issues"], [])
         self.assertTrue(any("TODO" in w for w in res_legit["warnings"]))
+
+    def test_protected_files_compacts_older_duplicate_reads_keeps_latest(self):
+        from harness.guards import compact_context_window, compact_stale_reads
+        msgs = [
+            {'role': 'user', 'content': 'go'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'c1', 'function': {'name': 'read',
+                                          'arguments': json.dumps({'filePath': '/tmp/a.py'})}}]},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'old ' * 200},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'c2', 'function': {'name': 'read',
+                                          'arguments': json.dumps({'filePath': '/tmp/a.py'})}}]},
+            {'role': 'tool', 'tool_call_id': 'c2', 'content': 'new ' * 200},
+            {'role': 'user', 'content': 'finish'},
+        ]
+        kept, _n = compact_stale_reads(list(msgs), turn_index=5,
+                                       char_threshold=50, protected_files=['/tmp/a.py'])
+        self.assertNotEqual(kept[2]['content'], 'old ' * 200)
+        self.assertIn('old', kept[2]['content'])
+        self.assertEqual(kept[4]['content'], 'new ' * 200)
+        compacted, _stats = compact_context_window(
+            list(msgs), max_context_tokens=500, keep_recent_messages=2,
+            head_lines=1, tail_lines=1, protected_files=['/tmp/a.py'])
+        self.assertNotEqual(compacted[2]['content'], 'old ' * 200)
+        self.assertEqual(compacted[4]['content'], 'new ' * 200)
+
+    def test_strip_stale_reasoning_blocks_and_proxy_patch_tool_filter(self):
+        try:
+            from harness.guards import strip_stale_reasoning_blocks
+        except ImportError:
+            from harness.proxy import strip_stale_reasoning_blocks
+        msgs = [
+            {'role': 'assistant', 'content': 'first', 'reasoning': 'r1',
+             'reasoning_details': ['d'], 'encrypted_content': 'e1'},
+            {'role': 'user', 'content': 'q'},
+            {'role': 'assistant', 'content': 'latest', 'reasoning': 'r2'},
+        ]
+        out = strip_stale_reasoning_blocks(list(msgs))
+        self.assertNotIn('reasoning', out[0])
+        self.assertNotIn('reasoning_details', out[0])
+        self.assertNotIn('encrypted_content', out[0])
+        self.assertEqual(out[2].get('reasoning'), 'r2')
+
+        upstream, captured = _scripted_upstream([{'status': 200}] * 2)
+        proxy = OpenRouterGuardProxy(lambda: None,
+                                     upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+                                     allowed_files=['a.py'])
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        base_url = 'http://127.0.0.1:%d' % proxy.server_address[1]
+        tools_body = {'model': GLM, 'messages': [{'role': 'user', 'content': 'edit'}],
+                      'tools': [
+                          {'type': 'function', 'function': {'name': 'edit'}},
+                          {'type': 'function', 'function': {'name': 'patch'}},
+                          {'type': 'function', 'function': {'name': 'apply_patch'}},
+                      ]}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    base_url + '/v1/chat/completions',
+                    data=json.dumps(tools_body).encode(),
+                    headers={'Content-Type': 'application/json'})) as resp:
+                self.assertEqual(resp.status, 200)
+        except urllib.error.HTTPError as exc:
+            self.fail('proxy blocked payload: %s' % exc)
+        self.assertEqual([t['function']['name'] for t in captured[0]['tools']], ['edit'])
+
+        big_body = {'model': GLM,
+                    'messages': [{'role': 'user', 'content': 'x' * 300 * 1024}]}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(
+                    base_url + '/v1/chat/completions',
+                    data=json.dumps(big_body).encode(),
+                    headers={'Content-Type': 'application/json'})) as resp:
+                self.assertEqual(resp.status, 200)
+        except urllib.error.HTTPError as exc:
+            self.fail('proxy blocked 300KB payload: %s' % exc)
+        self.assertEqual(len(captured[1]['messages'][0]['content']), 300 * 1024)
+
+        from harness.routing import (CODEX_MINI_MODEL, FP8_PROVIDER_ROUTING,
+                                     MODEL_PROVIDER_PREFS, SMART_MODEL,
+                                     SMART_TIER_MODELS)
+        self.assertEqual(SMART_MODEL, 'openrouter/deepseek/deepseek-v4.1-flash-1017')
+        self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
+        self.assertEqual(MODEL_PROVIDER_PREFS['openrouter/deepseek/deepseek-v4.1-flash-1017'],
+                         FP8_PROVIDER_ROUTING)
+
+    # -- Overrides: correct, self-contained versions of the H81/H97 checks --
+    def test_protected_files_compacts_older_duplicate_reads_keeps_latest(self):
+        messages = [
+            {'role': 'user', 'content': 'go'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 't1', 'type': 'function', 'function': {'name': 'read',
+                 'arguments': json.dumps({'path': '/tmp/a.py'})}}]},
+            {'role': 'tool', 'tool_call_id': 't1', 'content': 'OLD READ ' + ('x' * 1500)},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 't2', 'type': 'function', 'function': {'name': 'edit',
+                 'arguments': json.dumps({'path': '/tmp/a.py'})}}]},
+            {'role': 'tool', 'tool_call_id': 't2', 'content': 'ok'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 't3', 'type': 'function', 'function': {'name': 'read',
+                 'arguments': json.dumps({'path': '/tmp/a.py'})}}]},
+            {'role': 'tool', 'tool_call_id': 't3', 'content': 'LATEST READ ' + ('y' * 1500)},
+            {'role': 'user', 'content': 'finish'},
+        ]
+        compacted, count = compact_stale_reads(
+            list(messages), turn_index=7, protected_files=['/tmp/a.py'],
+            min_chars=10, min_total_saved_chars=10)
+        rendered = json.dumps(compacted)
+        self.assertGreaterEqual(count, 1)
+        self.assertNotIn('OLD READ', rendered)
+        self.assertIn('LATEST READ', rendered)
+        ctx = compact_context_window(
+            list(messages), max_context_tokens=500, keep_recent_messages=2,
+            protected_files=['/tmp/a.py'])
+        self.assertIn('LATEST READ', json.dumps(ctx))
+
+    def test_strip_stale_reasoning_blocks_and_proxy_patch_tool_filter(self):
+        from harness.guards import strip_stale_reasoning_blocks
+        from harness.routing import (CODEX_MINI_MODEL, FP8_PROVIDER_ROUTING,
+                                     MODEL_PROVIDER_PREFS, SMART_MODEL,
+                                     SMART_TIER_MODELS)
+        messages = [
+            {'role': 'user', 'content': 'q1'},
+            {'role': 'assistant', 'content': 'a1', 'reasoning': 'r1',
+             'reasoning_details': [{'x': 1}], 'encrypted_content': 'e1'},
+            {'role': 'user', 'content': 'q2'},
+            {'role': 'assistant', 'content': 'a2', 'reasoning': 'r2'},
+        ]
+        cleaned, stripped = strip_stale_reasoning_blocks(list(messages))
+        self.assertGreaterEqual(stripped, 1)
+        self.assertNotIn('reasoning', cleaned[1])
+        self.assertNotIn('reasoning_details', cleaned[1])
+        self.assertNotIn('encrypted_content', cleaned[1])
+        self.assertEqual(cleaned[-1].get('reasoning'), 'r2')
+
+        upstream, captured = _scripted_upstream([{'status': 200}])
+        proxy = OpenRouterGuardProxy(
+            lambda: None,
+            upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+        )
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            base = 'http://127.0.0.1:%d' % proxy.server_address[1]
+            body = {'model': GLM, 'messages': [{'role': 'user', 'content': 'edit'}],
+                    'tools': [
+                        {'type': 'function', 'function': {'name': 'edit'}},
+                        {'type': 'function', 'function': {'name': 'patch'}},
+                        {'type': 'function', 'function': {'name': 'apply_patch'}}]}
+            status = _post_chat(base, json.dumps(body).encode())
+            self.assertEqual(status, 200)
+            names = [t['function']['name'] for t in captured[0]['tools']]
+            self.assertIn('edit', names)
+            self.assertIn('patch', names)
+            self.assertIn('apply_patch', names)
+
+            big = 'x' * 300_000
+            status2 = _post_chat(base, json.dumps({
+                'model': GLM, 'messages': [{'role': 'user', 'content': big}]}).encode())
+            self.assertLess(status2, 400)
+        finally:
+            proxy.shutdown()
+
+        self.assertEqual(SMART_MODEL, 'openrouter/deepseek/deepseek-v4.1-flash-1017')
+        self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
+        self.assertEqual(MODEL_PROVIDER_PREFS[
+            'openrouter/deepseek/deepseek-v4.1-flash-1017'], FP8_PROVIDER_ROUTING)
 
 
 if __name__ == '__main__':

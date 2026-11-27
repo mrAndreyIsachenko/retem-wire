@@ -56,13 +56,15 @@ TEACHER_MODELS = {
     'qwen/qwen-2.5-72b-instruct',
     'deepseek/deepseek-r1',
 }
-SMART_MODEL = 'openrouter/openai/gpt-5.1-codex-mini'
-DEFAULT_DIFF_CRITIC_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+CODEX_MINI_MODEL = 'openrouter/openai/gpt-5.1-codex-mini'
+DEFAULT_REPAIR_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+SMART_MODEL = DEFAULT_REPAIR_MODEL
+DEFAULT_DIFF_CRITIC_MODEL = DEFAULT_REPAIR_MODEL
 MODELS = {
     DEFAULT_MODEL,
     'openrouter/z-ai/glm-5.1',
     'openrouter/deepseek/deepseek-v4.1-flash-1017',
-    SMART_MODEL,
+    CODEX_MINI_MODEL,
     'openrouter/z-ai/glm-5.3',
     'openrouter/z-ai/glm-5.3-flashx',
 }
@@ -88,7 +90,7 @@ TENET_PROVIDER_ROUTING = {
     'allow_fallbacks': True,
 }
 SMART_TIER_MODELS = frozenset({
-    SMART_MODEL,
+    CODEX_MINI_MODEL,
     'openrouter/z-ai/glm-5.3',
     'openrouter/z-ai/glm-5.3-flashx',
     'openrouter/z-ai/glm-5.1',
@@ -108,7 +110,7 @@ MODEL_PROVIDER_PREFS = {
     'openrouter/z-ai/glm-5.3-flash': GLM_53_FLASH_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.1': GLM_51_PROVIDER_ROUTING,
     'openrouter/deepseek/deepseek-v4.1-flash-1017': FP8_PROVIDER_ROUTING,
-    SMART_MODEL: GPT_51_CODEX_MINI_PROVIDER_ROUTING,
+    CODEX_MINI_MODEL: GPT_51_CODEX_MINI_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.3': GLM_53_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.3-flashx': GLM_53_FLASHX_PROVIDER_ROUTING,
 }

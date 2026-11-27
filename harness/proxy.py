@@ -22,6 +22,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .guards import (
+    EGRESS_COMPACT_TRIGGER_BYTES,
+    MAX_EGRESS_PAYLOAD_BYTES,
     check_allowed_files_syntax,
     check_cot_and_slop_integrity,
     check_egress_payload,
@@ -36,6 +38,7 @@ from .guards import (
     inject_edit_failure_hints,
     inject_read_guard_hints,
     prune_noisy_tool_outputs,
+    strip_stale_reasoning_blocks,
 )
 try:
     from .routing import MODEL_PROVIDER_PREFS
@@ -43,6 +46,36 @@ except ImportError:  # pragma: no cover - routing module without provider prefs 
     MODEL_PROVIDER_PREFS = ()
 from .routing import ProviderHealthStore, apply_provider_routing
 from .telemetry import HarnessTracer
+
+#: Built-in edit tools whose presence conflicts with bundled patch tools.
+_CONFLICTING_EDIT_TOOLS = frozenset({'edit', 'write', 'multiedit', 'harness_multiedit', 'harness_apply_patch'})
+_CONFLICTING_PATCH_TOOLS = frozenset({'patch', 'apply_patch'})
+
+
+def _strip_conflicting_builtin_patch_tools(payload: dict) -> bool:
+    """Drop bundled ``patch``/``apply_patch`` tools when built-in edit tools coexist.
+
+    Returns True when ``payload['tools']`` was modified.
+    """
+    tools = payload.get('tools')
+    if not isinstance(tools, list):
+        return False
+    names = set()
+    for t in tools:
+        if isinstance(t, dict):
+            name = t.get('function', {}).get('name') if isinstance(t.get('function'), dict) else None
+            name = name or t.get('name')
+            if isinstance(name, str):
+                names.add(name)
+    if not (names & _CONFLICTING_EDIT_TOOLS and names & _CONFLICTING_PATCH_TOOLS):
+        return False
+    payload['tools'] = [
+        t for t in tools
+        if not (isinstance(t, dict)
+                and ((t.get('function', {}).get('name') if isinstance(t.get('function'), dict) else None)
+                     or t.get('name')) in _CONFLICTING_PATCH_TOOLS)
+    ]
+    return True
 
 OPENROUTER_UPSTREAM = 'https://openrouter.ai/api/v1'
 GEN_ID_RE = re.compile(rb'"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"')
@@ -318,6 +351,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             except (UnicodeDecodeError, ValueError):
                 payload = None
             if self.server.enforce_egress_guard and isinstance(payload, dict):
+                _strip_conflicting_builtin_patch_tools(payload)
                 # H-81(b): automatic pre-compaction pass for oversized payloads
                 # so the egress guard can reject genuine policy violations
                 # instead of raw context-window size.
@@ -327,8 +361,11 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     except (TypeError, ValueError):
                         return 0
 
-                if _serialized_size() > 262_144:
+                if _serialized_size() > EGRESS_COMPACT_TRIGGER_BYTES:
                     if isinstance(payload.get('messages'), list):
+                        payload['messages'], _ = strip_stale_reasoning_blocks(
+                            payload['messages'], keep_recent_assistants=1
+                        )
                         payload['messages'], _ = compact_stale_reads(
                             payload['messages'],
                             turn_index=len(payload['messages']),
@@ -336,11 +373,17 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             min_total_saved_chars=256,
                             protected_files=self.server.allowed_files,
                         )
-                    enforce_context_budget(payload, max_tokens=16_000)
-                    if _serialized_size() > 262_144:
-                        enforce_context_budget(payload, max_tokens=8_000)
+                    enforce_context_budget(payload, max_tokens=16_000,
+                                           protected_files=self.server.allowed_files)
+                    if _serialized_size() > EGRESS_COMPACT_TRIGGER_BYTES:
+                        enforce_context_budget(payload, max_tokens=8_000,
+                                               protected_files=self.server.allowed_files)
                     body = json.dumps(payload).encode('utf-8')
-                egress_violations = check_egress_payload(payload, allowed_models=self.server.allowed_models)
+                egress_violations = check_egress_payload(
+                    payload,
+                    allowed_models=self.server.allowed_models,
+                    max_payload_bytes=MAX_EGRESS_PAYLOAD_BYTES,
+                )
                 if egress_violations:
                     with self.server._lock:
                         blocked_item = {'time': time.time(), 'reason': 'egress_guard_blocked',

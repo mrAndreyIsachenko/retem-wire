@@ -1898,6 +1898,42 @@ class SeatbeltSandboxTests(unittest.TestCase):
                             return_value={'ok': False, 'reason': 'guard_plugin_inactive'}):
                 self.assertEqual(main(['canary', '--state-dir', td, '--json']), 1)
 
+    def test_config_for_disables_builtin_patch_tools(self):
+        import tempfile
+        task = make_task(tempfile.mkdtemp(), [__file__])
+        cfg = config_for(task)
+        self.assertEqual(cfg['tools'], {'patch': False, 'apply_patch': False})
+        perms = cfg['agents']['guarded_worker']['permissions']
+        actions = {p['action'] for p in perms}
+        self.assertNotIn('patch', actions)
+        self.assertNotIn('apply_patch', actions)
+        self.assertIn('edit', actions)
+        self.assertIn('harness_apply_patch', actions)
+
+    def test_should_use_smart_tier_explicit_only_and_repair_prompt_scope(self):
+        import tempfile
+        from pathlib import Path
+        from harness.sandbox import build_micro_repair_prompt, should_use_smart_tier
+
+        root = tempfile.mkdtemp()
+        f1 = os.path.join(root, 'a.py')
+        f2 = os.path.join(root, 'b.py')
+        for p in (f1, f2):
+            with open(p, 'w') as fh:
+                fh.write('x = 1\n')
+        base = {'task_id': 't2', 'directory': root, 'files': [f1, f2],
+                'mode': 'model', 'max_steps': 16, 'prompt': 'do work'}
+        self.assertFalse(should_use_smart_tier(base, [f1, f2]))
+        self.assertTrue(should_use_smart_tier(dict(base, tier='smart'), [f1, f2]))
+        self.assertTrue(should_use_smart_tier(dict(base, complexity='high'), [f1, f2]))
+
+        repair_task = dict(base, files=[f1], read_only_files=[f2])
+        rd = Path(tempfile.mkdtemp())
+        originals = {f1: b'x = 0\n'}
+        prompt = build_micro_repair_prompt(repair_task, rd, originals)
+        self.assertIn('Allowed editable files (use exact absolute paths ONLY', prompt)
+        self.assertIn(f1, prompt)
+
 
 if __name__ == '__main__':
     unittest.main()

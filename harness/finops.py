@@ -187,7 +187,8 @@ def resolved_cost(path, result):
     data = json.loads(reconciliation.read_text())
     if data.get('result_sha256') != hashlib.sha256(Path(path).read_bytes()).hexdigest():
         raise GuardError('reconciliation_source_changed')
-    if (data.get('schema') != 'verified_billing.v1' or data.get('session_id') != result.get('session_id')
+    valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id')) if s}
+    if (data.get('schema') != 'verified_billing.v1' or data.get('session_id') not in valid_sids
             or data.get('task_id') != result.get('task_id')):
         raise GuardError('invalid_billing_reconciliation')
     cost = number(data.get('cost'), 'reconciled_cost')
@@ -266,8 +267,10 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
             raise GuardError('conservative_cap_too_low')
         bills = [{'id': None, 'resolution': 'conservative_step_cap', 'ordinal': 0, 'total_cost': cap}]
     else:
-        if (not rows or evidence.get('session_id') != result.get('session_id')
-                or ledger.get('session_id') != result.get('session_id')
+        valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id')) if s}
+        if (not rows or evidence.get('session_id') not in valid_sids
+                or ledger.get('session_id') not in valid_sids
+                or evidence.get('session_id') != ledger.get('session_id')
                 or not isinstance(supplied, list) or len(supplied) != len(rows)
                 or [r.get('ordinal') for r in supplied] != [r['ordinal'] for r in rows]):
             raise GuardError('complete_request_coverage_required')
@@ -429,7 +432,7 @@ def build_unexposed_settlement_evidence(run_dir, *, verified_by, mapping_source,
     has_api_key = bool(os.environ.get('OPENROUTER_API_KEY'))
     meta = {'mapping_source': mapping_source.strip(), 'verified_by': verified_by.strip()}
     if not rows:
-        return {'session_id': result['session_id'], 'requests': [],
+        return {'session_id': ledger.get('session_id') or result['session_id'], 'requests': [],
                 'empty_ledger_resolution': 'conservative_step_cap',
                 'capped_cost': max(number(result.get('observed_cost', 0), 'observed_cost'), 0.01), **meta}
     step_cap = max([number(r['cost'], 'local_request_cost')
@@ -454,7 +457,8 @@ def build_unexposed_settlement_evidence(run_dir, *, verified_by, mapping_source,
         else:
             supplied.append({'ordinal': row['ordinal'], 'resolution': 'conservative_step_cap',
                              'capped_cost': step_cap, **meta})
-    return {'session_id': result['session_id'], 'allow_proxy_stream_fallback': True, 'requests': supplied}
+    return {'session_id': ledger.get('session_id') or result['session_id'],
+            'allow_proxy_stream_fallback': True, 'requests': supplied}
 
 def auto_reconcile_from_proxy(run_dir, path, result, *, auth_bearer=None, fetch=None, db=DB):
     ledger_path = Path(run_dir) / 'requests.json'

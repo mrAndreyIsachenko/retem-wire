@@ -72,7 +72,8 @@ from .guards import (audit_patch_for_reward_hacking,
                      extract_runtime_assertion_locals)
 from .proxy import OPENROUTER_UPSTREAM, GuardError, openrouter_proxy
 from .report import build_repo_memory_hint, compute_rolling_slo_health
-from .routing import (DEFAULT_DIFF_CRITIC_MODEL, DEFAULT_MODEL, MODELS,
+from .routing import (DEFAULT_DIFF_CRITIC_MODEL, DEFAULT_MODEL,
+                      DEFAULT_REPAIR_MODEL, MODELS,
                       SMART_MODEL, SMART_TIER_MODELS, TEACHER_MODELS, ProviderHealthStore,
                       is_smart_tier_model, select_diff_critic_model)
 
@@ -1140,15 +1141,9 @@ def should_use_smart_tier(raw, resolved_files, *, line_threshold=400) -> bool:
         return False
     if raw.get('tier') == 'smart' or str(raw.get('complexity') or '').strip().lower() == 'high':
         return True
-    if len(resolved_files) >= 2:
-        return True
-    total_lines = 0
-    for p in resolved_files:
-        try:
-            total_lines += Path(p).read_bytes().count(b'\n') + 1
-        except OSError:
-            pass
-    return total_lines > line_threshold
+    # Explicit opt-in only: never auto-upgrade multi-file or >threshold-line
+    # tasks to the smart tier on attempt 1 (cost guard).
+    return False
 
 
 def validate_task(raw):
@@ -2374,8 +2369,6 @@ def config_for(task, *, base_url=None, run_dir=None):
             'read',
             'edit',
             'multiedit',
-            'patch',
-            'apply_patch',
             'harness_multiedit',
             'harness_apply_patch',
         )
@@ -2391,6 +2384,7 @@ def config_for(task, *, base_url=None, run_dir=None):
     if task['mode'] == 'patch':
         permissions += [{'action': a, 'resource': task['patch_file'], 'effect': 'allow'} for a in ('read', 'edit')]
     cfg = {'model': task['model'], 'small_model': task['model'], 'snapshot': False,
+           'tools': {'patch': False, 'apply_patch': False},
            'agents': {'guarded_worker': {'description': 'Scoped bounded coding worker',
            'mode': 'primary', 'steps': task['max_steps'], 'permissions': permissions}}}
     if base_url:
@@ -2850,7 +2844,13 @@ def build_micro_repair_prompt(task, run_dir, originals=None):
     )
     if failing_test_excerpts:
         prompt += '\n\n' + failing_test_excerpts
-    prompt += (
+    scope_lines = ('\n\nAllowed editable files (use exact absolute paths ONLY; do NOT call patch): '
+                   + json.dumps(list(task.get('files', ()))))
+    if task.get('read_only_files'):
+        scope_lines += '\nAllowed read-only files: ' + json.dumps(list(task.get('read_only_files', ())))
+    scope_lines += ('\nDo NOT call read on any path outside these exact lists '
+                    '(unlisted paths fail with Permission denied and abort repair).')
+    prompt += scope_lines + (
         '\n\n[TEST_ARGV FAILURE — fix only the failing assertion/import]:\n'
         'Apply the minimal targeted edit directly to fix the failure above; '
         'do NOT re-read entire files from scratch.\n'
@@ -4073,9 +4073,10 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     active_timeout_seconds[0] = repair_timeout
                                     _capture_assertion_locals(task, run_dir, test_env=test_env)
                                     repair_model = task.get('repair_model') or (
-                                        SMART_MODEL
+                                        DEFAULT_REPAIR_MODEL
                                         if (is_real_cli
                                             and not is_smart_tier_model(task.get('model'))
+                                            and task.get('model') != DEFAULT_REPAIR_MODEL
                                             and task.get('upstream_mode', 'openrouter') == 'openrouter')
                                         else task['model'])
                                     repair_task = dict(
