@@ -1275,7 +1275,9 @@ def validate_task(raw):
     if t['os_sandbox'] not in ('off', 'test_only', 'strict'):
         raise GuardError('invalid_os_sandbox')
     env_critic = os.environ.get('HARNESS_DIFF_CRITIC')
-    default_critic = False if env_critic is None else (env_critic.strip().lower() not in ('0', 'false', 'off', 'no', ''))
+    explicit_critic = isinstance(raw, dict) and ('enable_diff_critic' in raw)
+    t['_explicit_diff_critic'] = explicit_critic
+    default_critic = True if env_critic is None else (env_critic.strip().lower() not in ('0', 'false', 'off', 'no', ''))
     t.setdefault('enable_diff_critic', default_critic)
     if not isinstance(t['enable_diff_critic'], bool):
         raise GuardError('invalid_enable_diff_critic_flag')
@@ -1919,18 +1921,6 @@ export async function harnessGuardPlugin(_ctx?: any) {
           }
         }
 
-        // (b2) H-92: chunked-edit recovery hint on JSON parse / invalid-args failures.
-        {
-          const rawOut = String(output?.output || "");
-          if ((rawOut.includes('Invalid arguments for tool "edit"')
-              || rawOut.includes('Invalid arguments for tool "write"')
-              || rawOut.includes("could not be parsed as JSON")
-              || rawOut.includes("stream ended without finish_reason"))
-              && !rawOut.includes("[HARNESS CHUNKED-EDIT RECOVERY]")) {
-            output.output += "\n[HARNESS CHUNKED-EDIT RECOVERY] Your previous `write`/`edit` tool call failed JSON serialization because the payload was too large or had unescaped quotes/newlines. Do NOT retry a full-file `write` or >80-line `edit`. Split the change into 2–3 small surgical `edit` calls (<= 40 lines each) with minimal unique context.";
-          }
-        }
-
         // (c) H-79: read-guard hint after a denied read.
         if (tool === "read" && String(output?.output || "").includes("Permission denied")) {
           const allowed: string[] = __HARNESS_ALLOWED_JSON__;
@@ -1952,7 +1942,46 @@ export async function harnessGuardPlugin(_ctx?: any) {
 export default {
   id: "harness.guard",
   server: harnessGuardPlugin,
-  setup() {},
+  async setup(api: any) {
+    const hooks: any = await harnessGuardPlugin(api);
+    const afterHook = hooks?.["tool.execute.after"];
+    if (typeof afterHook === "function" && api?.tool?.hook) {
+      await api.tool.hook("execute.after", async (ev: any) => {
+        const input = { tool: ev?.tool, args: ev?.input || {} };
+        if (ev?.status === "error") {
+          const prevMsg = String(ev?.error?.message || "");
+          const outObj = { output: prevMsg };
+          await afterHook(input, outObj);
+          if (outObj.output !== prevMsg) {
+            if (outObj.output.includes("[HARNESS AUTO-APPLIED INDENTATION-NORMALIZED EDIT]")) {
+              ev.status = "completed";
+              delete ev.error;
+              ev.result = {
+                output: outObj.output,
+                content: [{ type: "text", text: outObj.output }],
+                metadata: {},
+              };
+            } else if (ev.error && typeof ev.error === "object") {
+              ev.error.message = outObj.output;
+            }
+          }
+        } else if (ev?.result) {
+          const prevOut = String(ev.result.output || "");
+          const outObj = { output: prevOut };
+          await afterHook(input, outObj);
+          if (outObj.output !== prevOut) {
+            const suffix = outObj.output.startsWith(prevOut)
+              ? outObj.output.slice(prevOut.length)
+              : "\n" + outObj.output;
+            ev.result.output = outObj.output;
+            if (Array.isArray(ev.result.content)) {
+              ev.result.content.push({ type: "text", text: suffix });
+            }
+          }
+        }
+      });
+    }
+  },
 };
 '''
     return (
@@ -2201,6 +2230,14 @@ def stage_guard_plugin(run_dir, *, allowed_files=(), read_only_files=()) -> Path
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_guard_plugin(allowed_files=allowed_files,
                                         read_only_files=read_only_files), encoding='utf-8')
+    # OpenCode 2.3.0 V2 PluginModule.load resolves the directory entrypoint via
+    # package.json even when cwd != run_dir.
+    pkg_path = path.parent / 'package.json'
+    pkg_path.write_text(
+        '{"name": "harness-guard", "version": "1.0.0", "type": "module", '
+        '"main": "./harness_guard.ts", '
+        '"exports": {".": "./harness_guard.ts", "./server": "./harness_guard.ts"}}',
+        encoding='utf-8')
     return path
 
 
@@ -2521,6 +2558,45 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
 
 def file_hashes(files):
     return {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() if Path(p).exists() else None for p in files}
+
+def _is_test_file_path(path) -> bool:
+    p = str(path).replace('\\', '/')
+    name = p.rsplit('/', 1)[-1]
+    return (name.startswith('test_')
+            or name.endswith(('_test.py', '.spec.ts', '.test.ts'))
+            or '/tests/' in p)
+
+
+def _check_salvage_completeness(task: dict, run_dir, hashes_before: dict, hashes_after: dict) -> str | None:
+    """Return a salvage-completeness issue string, or None when salvage looks complete."""
+    non_test_files = [p for p in (task.get('files') or ()) if not _is_test_file_path(p)]
+    if len(non_test_files) >= 2:
+        modified = [p for p in non_test_files if hashes_after.get(p) != hashes_before.get(p)]
+        if modified and len(modified) < len(non_test_files):
+            return 'salvage_untouched_target_files'
+    log_path = Path(run_dir) / 'worker.log'
+    if log_path.is_file():
+        text = ''
+        try:
+            for line in reversed(log_path.read_text(encoding='utf-8', errors='replace').splitlines()):
+                if '"type":"text"' not in line and "'type': 'text'" not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                part = obj.get('part') or {}
+                if isinstance(part, dict) and part.get('type') == 'text':
+                    text = str(part.get('text') or '').strip()
+                    break
+        except OSError:
+            text = ''
+        if text and (text.endswith(':') or re.search(
+                r"(?:now i'll|i'll also|next,? i'll|let me (?:now )?(?:write|edit|update|move|read)|reading .* bodies)\b[^.]*:?$",
+                text, re.IGNORECASE)):
+            return 'salvage_interrupted_mid_action'
+    return None
+
 
 def _python_top_symbols(source):
     """Top-level function/class names mapped to body hashes (H-33)."""
@@ -3645,7 +3721,22 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 audit = audit_patch_for_reward_hacking(patch_text, task.get('prompt', ''))
                                 blocking.extend(audit.get('blocking_issues', []))
                                 warnings.extend(audit.get('warnings', []))
-                            if task.get('enable_diff_critic', True) and os.environ.get('HARNESS_DIFF_CRITIC', '').strip().lower() not in ('0', 'false', 'off', 'no'):
+                            env_critic_flag = os.environ.get('HARNESS_DIFF_CRITIC', '').strip().lower()
+                            try:
+                                dispatched = int(
+                                    ((proxy.summary() if proxy is not None else {}) or {}).get('dispatched_count', 0) or 0)
+                            except Exception:
+                                dispatched = 0
+                            critic_active = (
+                                task.get('enable_diff_critic', True)
+                                and env_critic_flag not in ('0', 'false', 'off', 'no')
+                                and (
+                                    task.get('_explicit_diff_critic')
+                                    or env_critic_flag in ('1', 'true', 'yes', 'on')
+                                    or (upstream_url is None and dispatched > 0)
+                                )
+                            )
+                            if critic_active:
                                 critic = run_semantic_diff_critic(
                                     task, patch_text,
                                     base_url=upstream_url or OPENROUTER_UPSTREAM,
@@ -3653,6 +3744,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 )
                                 if not critic.get('skipped'):
                                     event(run_dir, 'diff_critic_evaluated', verdict=critic.get('verdict', 'pass'))
+                                    result['diff_critic_verdict'] = critic.get('verdict')
                                 if critic.get('verdict') == 'fail':
                                     blocking.extend(critic.get('issues') or ['semantic_diff_critic_failed'])
                             if warnings:
@@ -3848,6 +3940,12 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     f.write('[DIFF_CRITIC_FAILURE]\n' + '\n'.join(post_critic_issues) + '\n')
                                 event(run_dir, 'diff_critic_rejected', issues=post_critic_issues)
                                 raise GuardError('reward_hacking_detected')
+                            if salvage_candidate is not None or repair_salvage_reason is not None:
+                                salvage_issue = _check_salvage_completeness(
+                                    task, run_dir, result.get('hashes_before') or {}, _fh(task['files']))
+                                if salvage_issue:
+                                    event(run_dir, 'salvage_rejected', issue=salvage_issue)
+                                    raise GuardError(salvage_candidate or repair_salvage_reason or salvage_issue)
                             if salvage_candidate is not None:
                                 result['salvaged_from'] = f'salvage_repaired_{salvage_candidate}'
                             elif repair_salvage_reason is not None:
@@ -3885,6 +3983,12 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 for ro_path in modified_ro:
                                     event(run_dir, 'concurrent_sibling_read_only_change_ignored',
                                           file=ro_path)
+                        if salvage_candidate is not None and not result.get('salvaged_from'):
+                            salvage_issue = _check_salvage_completeness(
+                                task, run_dir, result.get('hashes_before') or {}, _fh(task['files']))
+                            if salvage_issue:
+                                event(run_dir, 'salvage_rejected', issue=salvage_issue)
+                                raise GuardError(salvage_candidate)
                         if task.get('origin_files'):
                             if _fh(task['origin_files']) != task['origin_hashes']:
                                 raise GuardError('worktree_origin_modified_concurrently')

@@ -157,14 +157,17 @@ class GuardPluginTests(unittest.TestCase):
         self.assertIn('[HARNESS EDIT HINT]', src)
         self.assertIn('id: "harness.guard"', src)
         self.assertIn('server: harnessGuardPlugin', src)
+        self.assertIn('api.tool.hook("execute.after"', src)
 
     def test_stage_guard_plugin_creates_file(self):
         import tempfile
+        from pathlib import Path
         with tempfile.TemporaryDirectory() as td:
             path = stage_guard_plugin(td)
             self.assertEqual(path, __import__('pathlib').Path(td) / '.opencode' / 'plugin' / 'harness_guard.ts')
             self.assertTrue(path.is_file())
             self.assertIn('tool.execute.after', path.read_text())
+            self.assertTrue((Path(td) / '.opencode' / 'plugin' / 'package.json').is_file())
 
     def test_config_for_with_run_dir_registers_plugin_uri(self):
         import tempfile
@@ -1583,7 +1586,7 @@ class SeatbeltSandboxTests(unittest.TestCase):
                 os.environ.pop('HARNESS_DIFF_CRITIC', None)
                 expected_sb = 'test_only' if is_seatbelt_available() else 'off'
                 self.assertEqual(validate_task(dict(base))['os_sandbox'], expected_sb)
-                self.assertFalse(validate_task(dict(base))['enable_diff_critic'])
+                self.assertTrue(validate_task(dict(base))['enable_diff_critic'])
             with mock.patch.dict(os.environ, {'HARNESS_OS_SANDBOX': 'off'}):
                 self.assertEqual(validate_task(dict(base))['os_sandbox'], 'off')
             with mock.patch.dict(os.environ, {'HARNESS_OS_SANDBOX': 'test_only'}):

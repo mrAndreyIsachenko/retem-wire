@@ -334,6 +334,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             turn_index=len(payload['messages']),
                             keep_recent_turns=1,
                             min_total_saved_chars=256,
+                            protected_files=self.server.allowed_files,
                         )
                     enforce_context_budget(payload, max_tokens=16_000)
                     if _serialized_size() > 262_144:
@@ -434,8 +435,9 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 if osc:
                     notices.append(
                         f"[HARNESS PLATEAU GUARD: you are oscillating on {osc['file']} "
-                        f"({osc['reason']}) — run the tests or rethink the root cause instead of "
-                        f"repeating edits]")
+                        f"({osc['reason']}) — re-read the target section once to verify exact "
+                        f"file contents, rethink the root cause, and never claim edits are "
+                        f"applied unless verified on disk]")
                     self.server.tracer.record_span('guard.edit_oscillation', kind='GUARDRAIL', status='ERROR',
                                                    attributes={'guardrail.name': 'edit_oscillation',
                                                                'guardrail.triggered': True,
@@ -454,7 +456,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                                                'harness.read_calls': stall['read_calls'],
                                                                'harness.turn_index': turn_index})
                     effective_reasoning_max_tokens = min(
-                        int(self.server.reasoning_max_tokens or 256), 256)
+                        int(self.server.reasoning_max_tokens or 1024), 1024)
             if notices and messages:
                 last = messages[-1]
                 if isinstance(last, dict):
@@ -510,7 +512,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 and isinstance(payload.get('messages'), list)
             ):
                 new_msgs, compacted = compact_stale_reads(
-                    payload['messages'], turn_index=turn_index, min_total_saved_chars=2400
+                    payload['messages'], turn_index=turn_index, min_total_saved_chars=2400,
+                    protected_files=self.server.allowed_files,
                 )
                 if compacted > 0:
                     payload['messages'] = new_msgs
@@ -546,7 +549,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 and isinstance(payload.get('messages'), list)
             ):
                 new_msgs, stats = compact_context_window(
-                    payload['messages'], max_context_tokens=self.server.max_context_tokens
+                    payload['messages'], max_context_tokens=self.server.max_context_tokens,
+                    protected_files=self.server.allowed_files,
                 )
                 if stats['truncated_messages'] > 0:
                     payload['messages'] = new_msgs

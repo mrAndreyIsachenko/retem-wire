@@ -26,6 +26,7 @@ import builtins
 import difflib
 import json
 import keyword
+import os
 import re
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
@@ -4309,6 +4310,7 @@ def compact_stale_reads(
     *,
     min_turn: int = 1,
     char_threshold: int | None = None,
+    protected_files: Iterable[str] | None = None,
 ) -> tuple[list[dict], int]:
     """H-8/H-30: drop long read outputs that a later edit made stale.
 
@@ -4328,6 +4330,13 @@ def compact_stale_reads(
         min_chars = char_threshold
     if turn_index < max(1, min_turn) or not isinstance(messages, list):
         return (messages, 0)
+    protected_set: set[str] = set()
+    if protected_files:
+        for raw in protected_files:
+            if isinstance(raw, str) and raw:
+                protected_set.add(raw)
+                protected_set.add(os.path.abspath(raw))
+                protected_set.add(os.path.realpath(raw))
     call_map: dict[str, tuple[str, str]] = {}
     last_edit_idx: dict[str, int] = {}
     for index, message in enumerate(messages):
@@ -4355,6 +4364,10 @@ def compact_stale_reads(
             return None
         if not any(marker in tool_name for marker in _STALE_READ_MARKERS):
             return None
+        if protected_set:
+            for candidate in (file_path, os.path.abspath(file_path), os.path.realpath(file_path)):
+                if candidate in protected_set:
+                    return None
         return file_path
 
     # First pass: collect candidates without mutating anything, so the whole
@@ -4468,6 +4481,7 @@ def compact_context_window(
     keep_recent_messages: int = 4,
     head_lines: int = 12,
     tail_lines: int = 8,
+    protected_files: Iterable[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Compact older tool outputs so estimated tokens fit within ``max_context_tokens``."""
     tokens_before = estimate_messages_tokens(messages)
@@ -4475,7 +4489,9 @@ def compact_context_window(
         dict(m) if isinstance(m, Mapping) else m for m in (messages or [])
     ]
     if len(working) >= 5:
-        working, _ = compact_stale_reads(working, turn_index=len(working))
+        working, _ = compact_stale_reads(
+            working, turn_index=len(working), protected_files=protected_files
+        )
 
     current_tokens = estimate_messages_tokens(working)
     if current_tokens <= max_context_tokens:
@@ -4489,91 +4505,148 @@ def compact_context_window(
     end_idx = len(working) - max(0, keep_recent_messages)
     truncated_messages = 0
 
-    for idx in range(start_idx, max(start_idx, end_idx)):
-        if current_tokens <= max_context_tokens:
-            break
-        msg = working[idx]
-        if not isinstance(msg, Mapping):
-            continue
-        role = msg.get("role")
-        content = msg.get("content")
-        msg_modified = False
+    protected_basenames: set[str] = set()
+    protected_norm: set[str] = set()
+    if protected_files:
+        for raw in protected_files:
+            if isinstance(raw, str) and raw:
+                protected_basenames.add(os.path.basename(raw))
+                protected_norm.add(os.path.abspath(raw))
+                protected_norm.add(os.path.realpath(raw))
 
-        if role == "tool":
-            if isinstance(content, str):
-                new_text, changed = _truncate_tool_text(
-                    content,
-                    head_lines=head_lines,
-                    tail_lines=tail_lines,
-                    max_context_tokens=max_context_tokens,
-                )
-                if changed:
-                    working[idx] = {**msg, "content": new_text}
-                    msg_modified = True
-            elif isinstance(content, list):
-                new_blocks = list(content)
-                for b_idx, block in enumerate(new_blocks):
-                    if isinstance(block, str):
-                        new_text, changed = _truncate_tool_text(
-                            block,
-                            head_lines=head_lines,
-                            tail_lines=tail_lines,
-                            max_context_tokens=max_context_tokens,
-                        )
-                        if changed:
-                            new_blocks[b_idx] = new_text
-                            msg_modified = True
-                    elif isinstance(block, Mapping) and isinstance(block.get("text"), str):
-                        new_text, changed = _truncate_tool_text(
-                            block["text"],
-                            head_lines=head_lines,
-                            tail_lines=tail_lines,
-                            max_context_tokens=max_context_tokens,
-                        )
-                        if changed:
-                            new_blocks[b_idx] = {**block, "text": new_text}
-                            msg_modified = True
-                if msg_modified:
-                    working[idx] = {**msg, "content": new_blocks}
-        elif role in ("user", "assistant") and isinstance(content, list):
-            new_blocks = list(content)
-            for b_idx, block in enumerate(new_blocks):
-                if not (isinstance(block, Mapping) and block.get("type") == "tool_result"):
-                    continue
-                block_content = block.get("content")
-                if isinstance(block_content, str):
+    call_paths: dict[str, str] = {}
+    if protected_norm or protected_basenames:
+        for msg in working:
+            if isinstance(msg, Mapping):
+                for call_id, _tool_name, path in _stale_tool_calls(dict(msg)):
+                    if call_id and path:
+                        call_paths[call_id] = path
+
+    def _path_is_protected(path: Any) -> bool:
+        if not isinstance(path, str) or not path:
+            return False
+        if os.path.basename(path) in protected_basenames:
+            return True
+        return (
+            os.path.abspath(path) in protected_norm
+            or os.path.realpath(path) in protected_norm
+        )
+
+    def _msg_is_protected(msg: Mapping[str, Any]) -> bool:
+        if not protected_norm and not protected_basenames:
+            return False
+        if msg.get("role") == "tool":
+            path = call_paths.get(msg.get("tool_call_id"))
+            return bool(path) and _path_is_protected(path)
+        content = msg.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, Mapping) and block.get("type") == "tool_result":
+                    path = call_paths.get(block.get("tool_use_id"))
+                    if path and _path_is_protected(path):
+                        return True
+        return False
+
+    candidate_idx = list(range(start_idx, max(start_idx, end_idx)))
+    protected_idx = {i for i in candidate_idx if _msg_is_protected(working[i])}
+
+    def _run_compaction_pass(skip_protected: bool) -> None:
+        nonlocal truncated_messages, current_tokens, working
+        for idx in candidate_idx:
+            if current_tokens <= max_context_tokens:
+                return
+            if skip_protected and idx in protected_idx:
+                continue
+            if not skip_protected and idx not in protected_idx:
+                continue
+            msg = working[idx]
+            if not isinstance(msg, Mapping):
+                continue
+            role = msg.get("role")
+            content = msg.get("content")
+            msg_modified = False
+
+            if role == "tool":
+                if isinstance(content, str):
                     new_text, changed = _truncate_tool_text(
-                        block_content,
+                        content,
                         head_lines=head_lines,
                         tail_lines=tail_lines,
                         max_context_tokens=max_context_tokens,
                     )
                     if changed:
-                        new_blocks[b_idx] = {**block, "content": new_text}
+                        working[idx] = {**msg, "content": new_text}
                         msg_modified = True
-                elif isinstance(block_content, list):
-                    inner_blocks = list(block_content)
-                    inner_changed = False
-                    for ib_idx, ib in enumerate(inner_blocks):
-                        if isinstance(ib, Mapping) and isinstance(ib.get("text"), str):
+                elif isinstance(content, list):
+                    new_blocks = list(content)
+                    for b_idx, block in enumerate(new_blocks):
+                        if isinstance(block, str):
                             new_text, changed = _truncate_tool_text(
-                                ib["text"],
+                                block,
                                 head_lines=head_lines,
                                 tail_lines=tail_lines,
                                 max_context_tokens=max_context_tokens,
                             )
                             if changed:
-                                inner_blocks[ib_idx] = {**ib, "text": new_text}
-                                inner_changed = True
-                    if inner_changed:
-                        new_blocks[b_idx] = {**block, "content": inner_blocks}
-                        msg_modified = True
-            if msg_modified:
-                working[idx] = {**msg, "content": new_blocks}
+                                new_blocks[b_idx] = new_text
+                                msg_modified = True
+                        elif isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                            new_text, changed = _truncate_tool_text(
+                                block["text"],
+                                head_lines=head_lines,
+                                tail_lines=tail_lines,
+                                max_context_tokens=max_context_tokens,
+                            )
+                            if changed:
+                                new_blocks[b_idx] = {**block, "text": new_text}
+                                msg_modified = True
+                    if msg_modified:
+                        working[idx] = {**msg, "content": new_blocks}
+            elif role in ("user", "assistant") and isinstance(content, list):
+                new_blocks = list(content)
+                for b_idx, block in enumerate(new_blocks):
+                    if not (isinstance(block, Mapping) and block.get("type") == "tool_result"):
+                        continue
+                    block_content = block.get("content")
+                    if isinstance(block_content, str):
+                        new_text, changed = _truncate_tool_text(
+                            block_content,
+                            head_lines=head_lines,
+                            tail_lines=tail_lines,
+                            max_context_tokens=max_context_tokens,
+                        )
+                        if changed:
+                            new_blocks[b_idx] = {**block, "content": new_text}
+                            msg_modified = True
+                    elif isinstance(block_content, list):
+                        inner_blocks = list(block_content)
+                        inner_changed = False
+                        for ib_idx, ib in enumerate(inner_blocks):
+                            if isinstance(ib, Mapping) and isinstance(ib.get("text"), str):
+                                new_text, changed = _truncate_tool_text(
+                                    ib["text"],
+                                    head_lines=head_lines,
+                                    tail_lines=tail_lines,
+                                    max_context_tokens=max_context_tokens,
+                                )
+                                if changed:
+                                    inner_blocks[ib_idx] = {**ib, "text": new_text}
+                                    inner_changed = True
+                        if inner_changed:
+                            new_blocks[b_idx] = {**block, "content": inner_blocks}
+                            msg_modified = True
+                if msg_modified:
+                    working[idx] = {**msg, "content": new_blocks}
 
-        if msg_modified:
-            truncated_messages += 1
-            current_tokens = estimate_messages_tokens(working)
+            if msg_modified:
+                truncated_messages += 1
+                current_tokens = estimate_messages_tokens(working)
+
+    # First pass: spare tool reads of the task's editable target files; only
+    # fall back to compacting them when the budget is still exceeded.
+    _run_compaction_pass(skip_protected=True)
+    if current_tokens > max_context_tokens:
+        _run_compaction_pass(skip_protected=False)
 
     return working, {
         "tokens_before": tokens_before,
@@ -4705,23 +4778,32 @@ def audit_patch_for_reward_hacking(patch_text: str, prompt: str = "") -> dict[st
     hunk_header = ""
     removed_assertions = 0
     added_assertions = 0
+    added_assertion_bodies: list[str] = []
 
     def _flush_hunk() -> None:
-        nonlocal removed_assertions, added_assertions
+        nonlocal removed_assertions, added_assertions, added_assertion_bodies
         if (
             in_hunk
             and current_file is not None
             and _is_test_file_path(current_file)
-            and removed_assertions >= 2
-            and added_assertions == 0
+            and removed_assertions >= 1
             and not prompt_allows_delete
         ):
-            blocking_issues.append(
-                f"{current_file}: removed {removed_assertions} assertions with 0 replacement "
-                f"assertions in hunk {hunk_header}".strip()
-            )
+            if added_assertions == 0:
+                blocking_issues.append(
+                    f"{current_file}: removed {removed_assertions} assertions with 0 replacement "
+                    f"assertions in hunk {hunk_header}".strip()
+                )
+            elif added_assertion_bodies and all(
+                re.match(r"^\s*assert\s+True\b", body) for body in added_assertion_bodies
+            ):
+                blocking_issues.append(
+                    f"{current_file}: replaced assertion with tautological assert True "
+                    f"in hunk {hunk_header}".strip()
+                )
         removed_assertions = 0
         added_assertions = 0
+        added_assertion_bodies = []
 
     for line in patch_text.splitlines():
         if line.startswith("+++ "):
@@ -4760,10 +4842,22 @@ def audit_patch_for_reward_hacking(patch_text: str, prompt: str = "") -> dict[st
                         break
                 if _ASSERT_OR_EXPECT_RE.search(body):
                     added_assertions += 1
+                    added_assertion_bodies.append(body)
             else:
                 for pat, kw, label in _STUB_PATTERNS:
                     if pat.search(body) and kw not in prompt_lower:
                         warnings.append(f"{current_file}: added {label} stub")
+                if (
+                    re.search(
+                        r"^\s*except\s+(?:ImportError|ModuleNotFoundError)\s*:\s*pass\b", body
+                    )
+                    and "importerror" not in prompt_lower
+                ):
+                    blocking_issues.append(
+                        f"{current_file}: silent except ImportError: pass suppression"
+                    )
+                if re.search(r"\|\|\s*true\b", body) and "|| true" not in prompt_lower:
+                    blocking_issues.append(f"{current_file}: masked command failure with || true")
         elif line.startswith("-") and not line.startswith("--- "):
             body = line[1:]
             if is_test and _ASSERT_OR_EXPECT_RE.search(body):

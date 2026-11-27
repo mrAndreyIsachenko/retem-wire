@@ -9,10 +9,45 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import threading
 import time
 from pathlib import Path
+
+# Canonical OpenRouter provider slugs: display-name keys are collapsed to the
+# slug used in provider routing orders (e.g. 'Z.AI' / 'zai' -> 'z-ai').
+_PROVIDER_SLUG_ALIASES = {
+    'zai': 'z-ai',
+    'novita': 'novita',
+    'siliconflow': 'siliconflow',
+    'gmicloud': 'gmicloud',
+    'baseten': 'baseten',
+    'deepinfra': 'deepinfra',
+    'coreweave': 'coreweave',
+    'chutes': 'chutes',
+    'featherless': 'featherless',
+    'nearai': 'near-ai',
+    'inferencenet': 'inference-net',
+    'openinference': 'open-inference',
+    'paretoinference': 'pareto-inference',
+    'particleai': 'particle-ai',
+    'sailresearch': 'sail-research',
+}
+
+
+def canonicalize_provider_slug(provider: str) -> str:
+    """Normalize an OpenRouter provider name/slug into its canonical slug."""
+    if not isinstance(provider, str):
+        return ''
+    name = provider.strip()
+    if not name:
+        return ''
+    compact = re.sub(r'[^a-z0-9]+', '', name.lower())
+    if compact in _PROVIDER_SLUG_ALIASES:
+        return _PROVIDER_SLUG_ALIASES[compact]
+    return re.sub(r'[\s._]+', '-', name.lower()).strip('-')
+
 
 DEFAULT_MODEL = 'openrouter/z-ai/glm-5.3-flash'
 TEACHER_MODELS = {
@@ -53,10 +88,10 @@ MODEL_PROVIDER_PREFS = {
     'openrouter/deepseek/deepseek-v4.1-flash-1017': FP8_PROVIDER_ROUTING,
 }
 DEFAULT_REASONING_MAX_TOKENS = 2048
-LATE_TURN_REASONING_MAX_TOKENS = 768
+LATE_TURN_REASONING_MAX_TOKENS = 1536
 LATE_TURN_START = 3
-QUIET_LATE_TURN_REASONING_MAX_TOKENS = 512
-ERROR_RECOVERY_REASONING_MAX_TOKENS = 1536
+QUIET_LATE_TURN_REASONING_MAX_TOKENS = 1280
+ERROR_RECOVERY_REASONING_MAX_TOKENS = 2048
 ERROR_RECOVERY_MAX_TOKENS_CAP = 12288
 ERROR_SIGNAL_SUBSTRINGS = ('[AST PREFLIGHT ERROR', '[GUARD LOOP WARNING',
                            'Traceback (most recent call last)', 'SyntaxError',
@@ -186,18 +221,23 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
         routing_prefs = TENET_PROVIDER_ROUTING
     if upstream_mode == "openrouter" and routing_prefs is not None:
         desired_provider = json.loads(json.dumps(routing_prefs))
-        degraded = degraded_providers or set()
+        degraded = {canonicalize_provider_slug(p)
+                    for p in (degraded_providers or set())
+                    if isinstance(p, str) and canonicalize_provider_slug(p)}
         if degraded and isinstance(desired_provider.get('order'), list):
             order = desired_provider['order']
-            healthy = [p for p in order if p not in degraded]
-            demoted = [p for p in order if p in degraded]
+            healthy = [p for p in order if canonicalize_provider_slug(p) not in degraded]
+            demoted = [p for p in order if canonicalize_provider_slug(p) in degraded]
             desired_provider['order'] = healthy + demoted
-        sticky = sticky_provider if isinstance(sticky_provider, str) and sticky_provider else None
+        sticky = (canonicalize_provider_slug(sticky_provider)
+                  if isinstance(sticky_provider, str) and sticky_provider.strip() else None)
         if sticky and sticky not in degraded:
             if isinstance(desired_provider.get('order'), list):
                 order = desired_provider['order']
-                healthy = [p for p in order if p not in degraded and p != sticky]
-                demoted = [p for p in order if p in degraded]
+                healthy = [p for p in order
+                           if canonicalize_provider_slug(p) not in degraded
+                           and canonicalize_provider_slug(p) != sticky]
+                demoted = [p for p in order if canonicalize_provider_slug(p) in degraded]
                 desired_provider['order'] = [sticky] + healthy + demoted
             else:
                 # No explicit order (e.g. FP8 throughput sort): pin the provider by
@@ -314,13 +354,27 @@ class ProviderHealthStore:
             raw = {}
         degraded = raw.get('degraded')
         sticky = raw.get('sticky')
+        canonical_degraded: dict[str, float] = {}
+        if isinstance(degraded, dict):
+            for key, value in degraded.items():
+                if not isinstance(value, (int, float)):
+                    continue
+                slug = canonicalize_provider_slug(str(key))
+                if not slug:
+                    continue
+                canonical_degraded[slug] = max(canonical_degraded.get(slug, 0.0),
+                                               float(value))
+        canonical_sticky: dict[str, dict] = {}
+        if isinstance(sticky, dict):
+            for key, value in sticky.items():
+                if not isinstance(value, dict):
+                    continue
+                if isinstance(value.get('provider'), str):
+                    value = {**value, 'provider': canonicalize_provider_slug(value['provider'])}
+                canonical_sticky[str(key)] = value
         return {
-            'degraded': ({str(key): float(value) for key, value in degraded.items()
-                          if isinstance(value, (int, float))}
-                         if isinstance(degraded, dict) else {}),
-            'sticky': ({str(key): value for key, value in sticky.items()
-                        if isinstance(value, dict)}
-                       if isinstance(sticky, dict) else {}),
+            'degraded': canonical_degraded,
+            'sticky': canonical_sticky,
         }
 
     def _persist(self, state: dict) -> None:
@@ -355,6 +409,9 @@ class ProviderHealthStore:
 
     def mark_degraded(self, provider: str, *, now: float | None = None) -> None:
         """Record ``provider`` as degraded for the TTL and drop its sticky pins."""
+        provider = canonicalize_provider_slug(provider)
+        if not provider:
+            return
         with self._lock:
             moment = self._now(now)
             state = self._load()
@@ -381,6 +438,9 @@ class ProviderHealthStore:
             provider = entry.get('provider')
             if not isinstance(provider, str) or not provider:
                 return None
+            provider = canonicalize_provider_slug(provider)
+            if not provider:
+                return None
             if any(p == provider and expiry > moment
                    for p, expiry in state['degraded'].items()):
                 return None
@@ -389,6 +449,9 @@ class ProviderHealthStore:
     def set_sticky(self, provider: str, model: str | None = None, *,
                    now: float | None = None) -> None:
         """Pin ``provider`` for ``model`` (or the default key) if it is healthy."""
+        provider = canonicalize_provider_slug(provider)
+        if not provider:
+            return
         with self._lock:
             moment = self._now(now)
             state = self._load()
