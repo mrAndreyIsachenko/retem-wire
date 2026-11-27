@@ -469,6 +469,7 @@ def build_herdr_dashboard_data(
         _iter_run_records,
         _to_float,
         _to_int,
+        compute_rolling_slo_health,
         compute_state_insights,
         scan_state_runs,
     )
@@ -847,6 +848,7 @@ def build_herdr_dashboard_data(
         },
         "funnel": funnel,
         "by_model": by_model,
+        "slo_health": insights.get("rolling_slo") or compute_rolling_slo_health(state_path),
         "top_blocked_reasons": [
             {"reason": reason, "count": count}
             for reason, count in blocked_reasons

@@ -792,7 +792,101 @@ def compute_state_insights(
     }
     if days is None and _include_recent:
         insights["recent_7d"] = _recent_7d_insights(state_dir, ref_now)
+        insights["rolling_slo"] = compute_rolling_slo_health(state_dir, now=ref_now)
     return insights
+
+
+def compute_rolling_slo_health(
+    state_dir: str | Path,
+    *,
+    window: int = 25,
+    min_samples: int = 10,
+    now: float | None = None,
+) -> dict:
+    """Compute rolling SLO drift over the last ``window`` model runs.
+
+    Aggregates clean first-pass / overall pass / salvage / zero-edit rates and
+    emits threshold warnings; ``guard_plugin_inactive`` escalates immediately
+    regardless of sample size.
+    """
+    records = [
+        (run_dir, result)
+        for run_dir, result in _iter_run_records(state_dir, days=None, now=now)
+        if result.get("mode") != "command"
+        and result.get("status") != "configuration_verified_no_model_call"
+    ]
+    recent = [res for _, res in records[-window:]]
+    n = len(recent)
+
+    def _rate(count: int) -> float:
+        return round(count / n, 4) if n else 0.0
+
+    clean_first_pass = sum(
+        1
+        for r in recent
+        if r.get("status") == "validation_passed_review_required"
+        and not r.get("salvaged_from")
+        and not r.get("micro_repair_attempted")
+    )
+    overall_pass = sum(
+        1
+        for r in recent
+        if r.get("status") in ("validation_passed_review_required", "patch_ready_review_required")
+    )
+    salvaged = sum(1 for r in recent if bool(r.get("salvaged_from")))
+    zero_edit = sum(
+        1
+        for r in recent
+        if r.get("status") not in ("validation_passed_review_required", "patch_ready_review_required")
+        and isinstance(r.get("hashes_before"), dict)
+        and isinstance(r.get("hashes_after"), dict)
+        and bool(r.get("hashes_before"))
+        and r.get("hashes_after") == r.get("hashes_before")
+    )
+    plugin_inactive = sum(
+        1
+        for r in recent
+        if bool((r.get("guard_heartbeat") or {}).get("inactive_warning"))
+        or "guard_plugin_inactive" in (r.get("health_warnings") or ())
+    )
+
+    clean_first_pass_rate = _rate(clean_first_pass)
+    overall_pass_rate = _rate(overall_pass)
+    salvage_rate = _rate(salvaged)
+    zero_edit_rate = _rate(zero_edit)
+
+    warnings: list[str] = []
+    if plugin_inactive > 0:
+        warnings.append("slo_guard_plugin_inactive")
+    if n >= min_samples:
+        if clean_first_pass_rate < 0.70:
+            warnings.append("slo_clean_first_pass_low")
+        if zero_edit_rate > 0.10:
+            warnings.append("slo_zero_edit_high")
+        if salvage_rate > 0.10:
+            warnings.append("slo_salvage_high")
+
+    if not warnings:
+        status = "healthy"
+    elif "slo_guard_plugin_inactive" in warnings or (
+        n >= min_samples and clean_first_pass_rate < 0.55
+    ):
+        status = "critical"
+    else:
+        status = "degraded"
+
+    return {
+        "status": status,
+        "window": window,
+        "sample_size": n,
+        "min_samples": min_samples,
+        "clean_first_pass_rate": clean_first_pass_rate,
+        "overall_pass_rate": overall_pass_rate,
+        "zero_edit_rate": zero_edit_rate,
+        "salvage_rate": salvage_rate,
+        "guard_plugin_inactive_runs": plugin_inactive,
+        "warnings": warnings,
+    }
 
 
 def _recent_7d_insights(state_dir: str | Path, ref_now: float) -> dict:
@@ -822,6 +916,28 @@ def format_state_insights_markdown(
     insights = compute_state_insights(state_dir, days=days, now=now)
     funnel = insights["task_funnel"]
     lines: list[str] = []
+    if "rolling_slo" in insights:
+        slo = insights["rolling_slo"]
+        status_label = {
+            "healthy": "HEALTHY",
+            "degraded": "DEGRADED",
+            "critical": "CRITICAL",
+        }.get(str(slo.get("status")), str(slo.get("status", "")).upper())
+        warnings = slo.get("warnings") or []
+        lines.extend(
+            [
+                f"## Rolling SLO Health (Last {slo.get('window', 25)} Runs)",
+                "",
+                f"- Status: {status_label}",
+                f"- Sample size: {slo.get('sample_size', 0)}",
+                f"- Clean first-pass: {slo.get('clean_first_pass_rate', 0.0) * 100:.1f}%",
+                f"- Zero-edit: {slo.get('zero_edit_rate', 0.0) * 100:.1f}%",
+                f"- Salvage: {slo.get('salvage_rate', 0.0) * 100:.1f}%",
+                "- Warnings: "
+                + (", ".join(warnings) if warnings else "None"),
+                "",
+            ]
+        )
     if days is None and "recent_7d" in insights:
         recent = insights["recent_7d"]
         lines.extend(

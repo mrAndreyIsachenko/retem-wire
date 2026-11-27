@@ -39,6 +39,7 @@ from .herdr import report_herdr_task
 from .finops import (
     DB,
     LIMITS,
+    SMART_TIER_LIMITS,
     STATE as _FINOPS_STATE,
     _reconcile_locked,
     auto_reconcile_from_proxy,
@@ -70,8 +71,10 @@ from .guards import (audit_patch_for_reward_hacking,
                      extract_failing_test_excerpts,
                      extract_runtime_assertion_locals)
 from .proxy import OPENROUTER_UPSTREAM, GuardError, openrouter_proxy
-from .report import build_repo_memory_hint
-from .routing import DEFAULT_MODEL, MODELS, TEACHER_MODELS, ProviderHealthStore
+from .report import build_repo_memory_hint, compute_rolling_slo_health
+from .routing import (DEFAULT_DIFF_CRITIC_MODEL, DEFAULT_MODEL, MODELS,
+                      SMART_MODEL, SMART_TIER_MODELS, TEACHER_MODELS, ProviderHealthStore,
+                      is_smart_tier_model, select_diff_critic_model)
 
 MAX_STEPS = LIMITS['max_steps'][1]
 
@@ -1126,6 +1129,28 @@ def infer_read_only_companion_files(files, *, directory='', existing_read_only=(
     return sorted(result)
 
 
+def should_use_smart_tier(raw, resolved_files, *, line_threshold=400) -> bool:
+    """Auto-tier routing: multi-file or large-file model-mode tasks without an
+    explicit model are upgraded to the smart tier."""
+    if not isinstance(raw, dict) or raw.get('mode', 'model') != 'model':
+        return False
+    if 'model' in raw and raw.get('model') is not None:
+        return False
+    if raw.get('auto_tier') is False or raw.get('tier') == 'fast':
+        return False
+    if raw.get('tier') == 'smart' or str(raw.get('complexity') or '').strip().lower() == 'high':
+        return True
+    if len(resolved_files) >= 2:
+        return True
+    total_lines = 0
+    for p in resolved_files:
+        try:
+            total_lines += Path(p).read_bytes().count(b'\n') + 1
+        except OSError:
+            pass
+    return total_lines > line_threshold
+
+
 def validate_task(raw):
     if not isinstance(raw, dict):
         raise GuardError('task_must_be_an_object')
@@ -1180,6 +1205,16 @@ def validate_task(raw):
     t.setdefault('mode', 'model')
     if t['mode'] not in ('model', 'patch', 'command'):
         raise GuardError('invalid_mode')
+    t.setdefault('tier', 'auto')
+    if t['tier'] not in ('auto', 'fast', 'smart'):
+        raise GuardError('invalid_tier')
+    t.setdefault('auto_tier', True)
+    if not isinstance(t['auto_tier'], bool):
+        raise GuardError('invalid_auto_tier_flag')
+    if t.get('complexity') is not None and (
+            not isinstance(t['complexity'], str)
+            or t['complexity'].strip().lower() not in ('low', 'normal', 'medium', 'high')):
+        raise GuardError('invalid_complexity')
     if t['mode'] == 'command':
         t['command_argv'] = executable_argv(t.get('command_argv'))
     elif not isinstance(t.get('prompt'), str) or not t['prompt'].strip():
@@ -1199,9 +1234,20 @@ def validate_task(raw):
             t['prompt'] = t['prompt'].replace(raw_abs, resolved)
     t['file_aliases'] = sorted(set(file_aliases))
     t['read_only_file_aliases'] = sorted(set(read_only_file_aliases))
-    t.setdefault('model', DEFAULT_MODEL)
-    if t['model'] not in MODELS | TEACHER_MODELS:
+    if t.get('model') is None:
+        t['model'] = SMART_MODEL if should_use_smart_tier(raw, t['files']) else DEFAULT_MODEL
+    _allowed_models = MODELS | TEACHER_MODELS | {f'openrouter/{m}' for m in TEACHER_MODELS}
+    if t['model'] not in _allowed_models:
         raise GuardError('unsupported_model')
+    if t.get('diff_critic_model') is not None:
+        if not isinstance(t['diff_critic_model'], str) or t['diff_critic_model'] not in _allowed_models:
+            raise GuardError('invalid_diff_critic_model')
+    else:
+        t['diff_critic_model'] = select_diff_critic_model(t['model'])
+    t.setdefault('repair_model', None)
+    if t['repair_model'] is not None and (
+            not isinstance(t['repair_model'], str) or t['repair_model'] not in _allowed_models):
+        raise GuardError('invalid_repair_model')
     t.setdefault('strategy', 'single')
     if t['strategy'] not in ('single', 'best_of_2'):
         raise GuardError('invalid_strategy')
@@ -1212,7 +1258,7 @@ def validate_task(raw):
     if t['candidate_models'] is not None:
         cm = t['candidate_models']
         if (not isinstance(cm, list) or not 1 <= len(cm) <= 2
-                or any(not isinstance(m, str) or m not in MODELS | TEACHER_MODELS for m in cm)):
+                or any(not isinstance(m, str) or m not in _allowed_models for m in cm)):
             raise GuardError('invalid_candidate_models')
     if (t['strategy'] == 'best_of_2' or t['auto_escalate']) and t['candidate_models'] is None:
         t['candidate_models'] = [t['model'],
@@ -1225,7 +1271,7 @@ def validate_task(raw):
             t['max_context_tokens'] = None
     t.setdefault('fallback_teacher_model', None)
     if t['fallback_teacher_model'] is not None and \
-            t['fallback_teacher_model'] not in TEACHER_MODELS | MODELS:
+            t['fallback_teacher_model'] not in _allowed_models:
         raise GuardError('invalid_fallback_teacher_model')
     t.setdefault('enforce_egress_guard', True)
     if not isinstance(t['enforce_egress_guard'], bool):
@@ -1281,7 +1327,8 @@ def validate_task(raw):
     t.setdefault('enable_diff_critic', default_critic)
     if not isinstance(t['enable_diff_critic'], bool):
         raise GuardError('invalid_enable_diff_critic_flag')
-    for key, (default, maximum) in LIMITS.items():
+    effective_limits = SMART_TIER_LIMITS if is_smart_tier_model(t['model']) else LIMITS
+    for key, (default, maximum) in effective_limits.items():
         value = number(t.setdefault(key, default), key)
         if not 0 < value <= maximum or (key == 'max_steps' and type(value) is not int):
             raise GuardError(f'invalid_{key}')
@@ -1350,16 +1397,39 @@ def check_patch(task):
     if git('--check').returncode:
         raise GuardError('patch_does_not_apply_cleanly')
 
-def render_guard_plugin(allowed_files=(), read_only_files=()) -> str:
+def render_guard_plugin(allowed_files=(), read_only_files=(), *, heartbeat_path=None) -> str:
     """Render the in-loop TypeScript guard plugin injected into OpenCode runs."""
     allowed_json = json.dumps([str(a) for a in allowed_files])
     read_only_json = json.dumps([str(r) for r in read_only_files])
+    heartbeat_json = json.dumps(str(Path(heartbeat_path).resolve()) if heartbeat_path else None)
     harness_root_json = json.dumps(str(Path(__file__).resolve().parent.parent))
     body = r'''// Harness in-loop guard plugin (auto-generated; do not edit by hand).
 // Provides immediate syntax checks after write-like tools, targeted
 // recovery hints after failed edit calls, and transactional H-94 tools.
-import { realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, realpathSync } from "node:fs";
 import * as nodePath from "node:path";
+
+const HEARTBEAT_PATH: string | null = __HARNESS_HEARTBEAT_JSON__;
+
+function recordGuardHeartbeat(kind: "setup" | "after", toolName?: string) {
+  try {
+    if (!HEARTBEAT_PATH) return;
+    let prev: any = {};
+    try { prev = JSON.parse(readFileSync(HEARTBEAT_PATH, "utf8")); } catch {}
+    const setupCalls = Number(prev?.setup_calls || 0) + (kind === "setup" ? 1 : 0);
+    const hookCalls = Number(prev?.hook_calls || 0) + (kind === "after" ? 1 : 0);
+    const isWriteTool = kind === "after" && ["edit", "write", "multiedit", "patch", "apply_patch", "harness_multiedit", "harness_apply_patch"].includes(String(toolName || "").toLowerCase());
+    const writeHookCalls = Number(prev?.write_hook_calls || 0) + (isWriteTool ? 1 : 0);
+    writeFileSync(HEARTBEAT_PATH, JSON.stringify({
+      loaded: true,
+      setup_calls: setupCalls,
+      hook_calls: hookCalls,
+      write_hook_calls: writeHookCalls,
+      last_tool: toolName || prev?.last_tool || null,
+      updated_at: Date.now(),
+    }));
+  } catch {}
+}
 
 function resolveCanonical(p: string): string {
   try {
@@ -1456,6 +1526,7 @@ async function runHarnessEdit(
 }
 
 export async function harnessGuardPlugin(_ctx?: any) {
+  recordGuardHeartbeat("setup");
   let toolDefs: Record<string, any> | undefined;
   try {
     const mod: any = await import("@opencode-ai/plugin");
@@ -1496,6 +1567,7 @@ export async function harnessGuardPlugin(_ctx?: any) {
     ...(toolDefs ? { tool: toolDefs } : {}),
     "tool.execute.after": async (input: any, output: any) => {
       try {
+        recordGuardHeartbeat("after", String(input?.tool || ""));
         const tool = String(input?.tool || "");
         const filePath = String(input?.args?.filePath || input?.args?.file_path || input?.args?.path || "");
 
@@ -1943,6 +2015,7 @@ export default {
   id: "harness.guard",
   server: harnessGuardPlugin,
   async setup(api: any) {
+    recordGuardHeartbeat("setup");
     const hooks: any = await harnessGuardPlugin(api);
     const afterHook = hooks?.["tool.execute.after"];
     if (typeof afterHook === "function" && api?.tool?.hook) {
@@ -1988,6 +2061,7 @@ export default {
         body.replace('__HARNESS_ALLOWED_JSON__', allowed_json)
         .replace('__HARNESS_READ_ONLY_JSON__', read_only_json)
         .replace('__HARNESS_REPO_ROOT__', harness_root_json)
+        .replace('__HARNESS_HEARTBEAT_JSON__', heartbeat_json)
     )
 
 
@@ -2229,7 +2303,9 @@ def stage_guard_plugin(run_dir, *, allowed_files=(), read_only_files=()) -> Path
     path = Path(run_dir) / '.opencode' / 'plugin' / 'harness_guard.ts'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_guard_plugin(allowed_files=allowed_files,
-                                        read_only_files=read_only_files), encoding='utf-8')
+                                        read_only_files=read_only_files,
+                                        heartbeat_path=Path(run_dir) / '.opencode' / 'guard_heartbeat.json'),
+                    encoding='utf-8')
     # OpenCode 2.3.0 V2 PluginModule.load resolves the directory entrypoint via
     # package.json even when cwd != run_dir.
     pkg_path = path.parent / 'package.json'
@@ -2239,6 +2315,26 @@ def stage_guard_plugin(run_dir, *, allowed_files=(), read_only_files=()) -> Path
         '"exports": {".": "./harness_guard.ts", "./server": "./harness_guard.ts"}}',
         encoding='utf-8')
     return path
+
+
+def check_guard_plugin_heartbeat(run_dir, *, files_changed: bool, check_enabled: bool = True) -> dict:
+    """Verify the in-loop guard plugin actually ran during a guarded worker session."""
+    hb_path = Path(run_dir) / '.opencode' / 'guard_heartbeat.json'
+    plugin_loaded = False
+    setup_calls = hook_calls = write_hook_calls = 0
+    try:
+        data = json.loads(hb_path.read_text())
+        plugin_loaded = bool(data.get('loaded'))
+        setup_calls = int(data.get('setup_calls') or 0)
+        hook_calls = int(data.get('hook_calls') or 0)
+        write_hook_calls = int(data.get('write_hook_calls') or 0)
+    except (OSError, ValueError):
+        pass
+    inactive_warning = bool(check_enabled and files_changed
+                            and (not plugin_loaded or write_hook_calls <= 0))
+    return {'plugin_loaded': plugin_loaded, 'setup_calls': setup_calls,
+            'hook_calls': hook_calls, 'write_hook_calls': write_hook_calls,
+            'inactive_warning': inactive_warning}
 
 
 def config_for(task, *, base_url=None, run_dir=None):
@@ -2309,7 +2405,8 @@ def config_for(task, *, base_url=None, run_dir=None):
 def verify_permissions(payload, task):
     for a in payload.get('data', []):
         m = a.get('model')
-        if isinstance(m, dict) and f"{m.get('providerID')}/{m.get('id')}" not in MODELS:
+        if isinstance(m, dict) and f"{m.get('providerID')}/{m.get('id')}" not in (
+                MODELS | TEACHER_MODELS | {f'openrouter/{mm}' for mm in TEACHER_MODELS}):
             raise GuardError('unsupported_agent_model')
     agent = next((a for a in payload.get('data', []) if a.get('id') == 'guarded_worker'), None)
     if not agent or agent.get('steps') != task['max_steps']:
@@ -3524,6 +3621,169 @@ def run_semantic_diff_critic(task: dict, patch_text: str, *, base_url: str | Non
     return {'verdict': 'pass', 'issues': []}
 
 
+def _guard_plugin_template_hash() -> str:
+    return hashlib.sha256(render_guard_plugin().encode('utf-8')).hexdigest()[:12]
+
+
+def run_opencode_canary(*, cli=None, state=None, timeout_seconds=20) -> dict:
+    """Zero-cost local mock-SSE canary: verify the guard plugin loads, its
+    write hook fires, and the in-loop syntax-check message reaches the model."""
+    import tempfile
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    cli = str(cli or CLI)
+    if not Path(cli).exists():
+        return {'ok': False, 'reason': 'cli_not_found'}
+    cli_mtime_ns = Path(cli).stat().st_mtime_ns
+    plugin_hash = _guard_plugin_template_hash()
+    try:
+        cli_version = subprocess.run([cli, '--version'], capture_output=True, text=True,
+                                     timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        cli_version = ''
+
+    flags = {'syntax_hook_verified': False, 'requests': 0, 'target_file': ''}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            try:
+                body = json.loads(self.rfile.read(length) or b'{}')
+            except ValueError:
+                body = {}
+            if any('[HARNESS IN-LOOP SYNTAX CHECK FAILED]' in json.dumps(m)
+                   for m in body.get('messages', [])):
+                flags['syntax_hook_verified'] = True
+            first = flags['requests'] == 0
+            flags['requests'] += 1
+            props: dict = {}
+            for t in body.get('tools', []):
+                fn = t.get('function') or {}
+                params = fn.get('parameters') or t.get('parameters') or {}
+                if (fn.get('name') or t.get('name') or '') == 'edit':
+                    props = params.get('properties') or {}
+                    break
+
+            def pick(a, b, default):
+                for name in (a, b):
+                    if name in props:
+                        return name
+                return default
+
+            tool_args = {pick('filePath', 'path', 'filePath'): flags['target_file'],
+                         pick('oldString', 'old_string', 'oldString'): 'VALUE = 1\n',
+                         pick('newString', 'new_string', 'newString'): 'def broken(:\n    pass\n'}
+            if first:
+                stream_delta_msg = {'role': 'assistant', 'content': None,
+                                    'tool_calls': [{'index': 0, 'id': 'call_1',
+                                                    'type': 'function',
+                                                    'function': {'name': 'edit',
+                                                                 'arguments': json.dumps(tool_args)}}]}
+                msg = stream_delta_msg
+                finish = 'tool_calls'
+            else:
+                msg = {'role': 'assistant', 'content': 'done'}
+                finish = 'stop'
+            payload = {'id': 'canary', 'object': 'chat.completion', 'created': int(time.time()),
+                       'model': 'canary', 'choices': [{'index': 0, 'message': msg,
+                                                       'finish_reason': finish}]}
+            try:
+                if body.get('stream'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/event-stream')
+                    self.end_headers()
+                    chunk = dict(payload)
+                    chunk['object'] = 'chat.completion.chunk'
+                    chunk['choices'] = [{'index': 0, 'delta': stream_delta_msg if first else msg,
+                                         'finish_reason': None}]
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    end_chunk = {'id': 'canary', 'object': 'chat.completion.chunk',
+                                 'created': int(time.time()), 'model': 'canary',
+                                 'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}]}
+                    self.wfile.write(f"data: {json.dumps(end_chunk)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                else:
+                    data = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+            except OSError:
+                pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    work_dir = None
+    canary_run_dir = None
+    try:
+        work_dir = Path(tempfile.mkdtemp(prefix='harness_canary_ws_')).resolve()
+        canary_run_dir = Path(tempfile.mkdtemp(prefix='harness_canary_run_')).resolve()
+        target_file = work_dir / 'canary_target.py'
+        target_file.write_text('VALUE = 1\n')
+        flags['target_file'] = str(target_file)
+        canary_task = {'task_id': 'canary', 'directory': str(work_dir),
+                       'files': [str(target_file)], 'mode': 'model',
+                       'model': 'openrouter/z-ai/glm-5.3-flash',
+                       'max_steps': 4, 'prompt': 'edit canary_target.py'}
+        cfg = config_for(canary_task, base_url=f'http://127.0.0.1:{port}/api/v1',
+                         run_dir=canary_run_dir)
+        (canary_run_dir / 'opencode.jsonc').write_text(json.dumps(cfg, indent=2))
+        env = dict(os.environ)
+        env.update(stage_isolation_sandbox(canary_run_dir))
+        env['OPENCODE_CONFIG'] = str(canary_run_dir / 'opencode.jsonc')
+        env['OPENROUTER_API_KEY'] = 'canary-dummy-token'
+        try:
+            subprocess.run([cli, 'run', '--standalone', '--auto', '--format', 'json',
+                            '--agent', 'guarded_worker',
+                            '--model', 'openrouter/z-ai/glm-5.3-flash', 'Edit canary_target.py'],
+                           cwd=str(work_dir), env=env, capture_output=True, timeout=timeout_seconds)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        hb = check_guard_plugin_heartbeat(canary_run_dir, files_changed=True, check_enabled=True)
+        ok = bool(hb['plugin_loaded'] and hb['write_hook_calls'] >= 1 and flags['syntax_hook_verified'])
+        reason = '' if ok else (
+            'guard_plugin_inactive' if not hb['plugin_loaded'] or hb['write_hook_calls'] < 1
+            else 'syntax_hook_not_observed')
+        stamp = {'ok': ok, 'reason': reason, 'cli': cli, 'cli_version': cli_version,
+                 'cli_mtime_ns': cli_mtime_ns, 'plugin_hash': plugin_hash,
+                 'heartbeat': hb, 'syntax_hook_verified': flags['syntax_hook_verified'],
+                 'checked_at': time.time()}
+        if state is not None:
+            try:
+                private_write(Path(state) / 'opencode_canary.json', stamp)
+            except OSError:
+                pass
+        return stamp
+    finally:
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(canary_run_dir, ignore_errors=True)
+
+
+def ensure_opencode_canary(*, cli=None, state=None):
+    """Return a cached canary stamp when CLI and plugin template are unchanged."""
+    cli_path = Path(str(cli or CLI))
+    state_path = Path(state) / 'opencode_canary.json' if state is not None else None
+    try:
+        if state_path is not None and state_path.is_file() and cli_path.is_file():
+            cached = json.loads(state_path.read_text())
+            if (cached.get('ok') is True
+                    and cached.get('cli_mtime_ns') == cli_path.stat().st_mtime_ns
+                    and cached.get('plugin_hash') == _guard_plugin_template_hash()):
+                return cached
+    except (OSError, ValueError):
+        pass
+    return run_opencode_canary(cli=cli, state=state)
+
+
 def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_url=None, fetch=None,
              _quiet=False, _return_result=False):
     if cli is None:
@@ -3770,6 +4030,9 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             max_repair_rounds = int(task.get('max_repair_rounds', 2))
                             planned_repair_timeout = compute_repair_timeout_seconds(
                                 task, elapsed_seconds=time.monotonic() - started)
+                            _repair_spend_cap = min(
+                                budget * 0.85,
+                                0.22 if is_smart_tier_model(task.get('model')) else 0.12)
                             repair_eligible = (
                                 planned_repair_timeout >= 25
                                 and max_repair_rounds >= 1
@@ -3781,7 +4044,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 and known_spend is not None
                                 and (salvage_candidate == 'step_limit'
                                      or result.get('steps', 0) <= task['max_steps'])
-                                and known_spend <= min(budget * 0.8, 0.08)
+                                and known_spend <= _repair_spend_cap
                             )
                             if critic_issues and not repair_eligible:
                                 raise GuardError('reward_hacking_detected')
@@ -3809,12 +4072,24 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     repair_timeout = planned_repair_timeout
                                     active_timeout_seconds[0] = repair_timeout
                                     _capture_assertion_locals(task, run_dir, test_env=test_env)
+                                    repair_model = task.get('repair_model') or (
+                                        SMART_MODEL
+                                        if (is_real_cli
+                                            and not is_smart_tier_model(task.get('model'))
+                                            and task.get('upstream_mode', 'openrouter') == 'openrouter')
+                                        else task['model'])
                                     repair_task = dict(
                                         task,
+                                        model=repair_model,
                                         max_steps=repair_max_steps,
                                         timeout_seconds=repair_timeout,
                                         prompt=build_micro_repair_prompt(task, run_dir, originals),
                                     )
+                                    if is_smart_tier_model(repair_model) and budget < 0.25:
+                                        budget = min(
+                                            max(float(task['max_task_cost_usd']) - (known_spend or 0.0),
+                                                budget),
+                                            max(budget, 0.25))
                                     primary_steps = result.get('steps', 0)
                                     primary_cost = result.get('cost')
                                     primary_observed = result.get('observed_cost')
@@ -3823,6 +4098,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     result['session_id'] = sid2
                                     result['micro_repair_session_id'] = sid2
                                     result['micro_repair_attempted'] = True
+                                    result['micro_repair_model'] = repair_model
                                     result['micro_repair_rounds'] = repair_round
                                     result['steps'] = 0
                                     result['cost'] = None
@@ -4029,10 +4305,39 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                 result['duration_seconds'] = round(time.monotonic() - started, 3)
                 result['finished_at'] = time.time()
                 result['validation_attempted'] = validation_attempted
+                if not check and task['mode'] == 'model' and is_real_cli \
+                        and os.environ.get('HARNESS_SKIP_CANARY') != '1':
+                    try:
+                        canary_res = ensure_opencode_canary(cli=str(cli), state=state)
+                        if canary_res and not canary_res.get('ok'):
+                            result.setdefault('health_warnings', []).append('opencode_canary_failed')
+                            event(run_dir, 'opencode_canary_failed', reason=canary_res.get('reason'))
+                    except OSError:
+                        pass
+                _hb_enabled = bool(not check and task['mode'] == 'model'
+                                   and is_real_cli and result.get('session_id'))
+                _files_changed = bool(result.get('hashes_after') != result.get('hashes_before'))
+                hb = check_guard_plugin_heartbeat(run_dir, files_changed=_files_changed,
+                                                  check_enabled=_hb_enabled)
+                result['guard_heartbeat'] = hb
+                if hb['inactive_warning']:
+                    result.setdefault('health_warnings', []).append('guard_plugin_inactive')
+                    event(run_dir, 'guard_plugin_inactive', hook_calls=hb['hook_calls'],
+                          write_hook_calls=hb['write_hook_calls'])
                 result_path = run_dir / 'result.json'
                 event(run_dir, 'run_finished', status=result['status'], reason=result['reason'],
                       cost=result['cost'], test_return_code=result['test_return_code'])
                 private_write(result_path, result)
+                if not check and task['mode'] == 'model' and is_real_cli:
+                    try:
+                        slo = compute_rolling_slo_health(state)
+                        result['slo_health'] = slo
+                        for w in (slo.get('warnings') or ()):
+                            if w not in (result.get('health_warnings') or []):
+                                result.setdefault('health_warnings', []).append(w)
+                        private_write(result_path, result)
+                    except OSError:
+                        pass
                 if proxy is not None and result.get('cost') is None:
                     try:
                         rec = auto_reconcile_from_proxy(
@@ -4075,6 +4380,10 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
     out = {k: result.get(k) for k in ('status', 'reason', 'artifact', 'cost', 'observed_cost', 'steps')}
     if reconciled_cost is not None:
         out['reconciled_cost'] = reconciled_cost
+    if isinstance(result.get('slo_health'), dict) and result['slo_health'].get('status') not in (None, 'healthy'):
+        out['slo_status'] = result['slo_health']['status']
+    if result.get('health_warnings'):
+        out['health_warnings'] = list(result['health_warnings'])
     if _return_result:
         return result
     if not _quiet:

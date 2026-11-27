@@ -25,6 +25,9 @@ STATE = Path(os.environ.get("HARNESS_STATE_DIR") or (Path.home() / ".local/share
 LIMITS = {'max_steps': (16, 25), 'max_cost_usd': (.15, .30),
           'max_task_cost_usd': (.40, .60), 'timeout_seconds': (240, 360),
           'test_timeout_seconds': (120, 300)}
+SMART_TIER_LIMITS = {'max_steps': (18, 25), 'max_cost_usd': (.30, .50),
+                     'max_task_cost_usd': (.75, 1.00), 'timeout_seconds': (300, 420),
+                     'test_timeout_seconds': (120, 300)}
 
 _GEN_ID_CHARS = frozenset(
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-')

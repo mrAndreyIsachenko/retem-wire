@@ -617,6 +617,28 @@ def _run_herdr_spawn(args: argparse.Namespace) -> int:
     return 0 if result.get("status") == "spawned" else 1
 
 
+def _run_canary(args: argparse.Namespace) -> int:
+    from harness.sandbox import run_opencode_canary
+
+    try:
+        res = run_opencode_canary(state=args.state_dir)
+    except OSError as exc:
+        print(f"canary: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(res, indent=2, sort_keys=True, default=str))
+    else:
+        status = "OK" if res.get("ok") else "FAILED"
+        hb = res.get("heartbeat") or {}
+        print(f"canary: {status}"
+              + (f" (reason={res['reason']})" if not res.get("ok") and res.get("reason") else ""))
+        print(f"  cli_version: {res.get('cli_version') or 'unknown'}")
+        print(f"  plugin_hash: {res.get('plugin_hash')}")
+        print(f"  write_hook_calls: {hb.get('write_hook_calls', 0)}")
+        print(f"  syntax_hook_verified: {bool(res.get('syntax_hook_verified'))}")
+    return 0 if res.get("ok") else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     default_state_dir = os.environ.get(
         "HARNESS_STATE_DIR",
@@ -1077,6 +1099,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--direction", choices=("right", "down"), default="right",
         help="split direction (default: %(default)s)")
     herdr_ui.set_defaults(handler=_run_herdr_ui)
+
+    canary = subparsers.add_parser(
+        "canary", help="run the local zero-cost OpenCode guard-plugin canary")
+    canary.add_argument(
+        "--state-dir", default=default_state_dir,
+        help="state directory for the canary stamp cache (default: %(default)s)")
+    canary.add_argument("--json", action="store_true", help="print raw JSON stamp")
+    canary.set_defaults(handler=_run_canary)
 
     return parser
 

@@ -56,10 +56,15 @@ TEACHER_MODELS = {
     'qwen/qwen-2.5-72b-instruct',
     'deepseek/deepseek-r1',
 }
+SMART_MODEL = 'openrouter/openai/gpt-5.1-codex-mini'
+DEFAULT_DIFF_CRITIC_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
 MODELS = {
     DEFAULT_MODEL,
     'openrouter/z-ai/glm-5.1',
     'openrouter/deepseek/deepseek-v4.1-flash-1017',
+    SMART_MODEL,
+    'openrouter/z-ai/glm-5.3',
+    'openrouter/z-ai/glm-5.3-flashx',
 }
 FP8_PROVIDER_ROUTING = {
     'quantizations': ['fp8', 'bf16', 'fp16'],
@@ -82,10 +87,30 @@ TENET_PROVIDER_ROUTING = {
     'order': ['featherless', 'chutes', 'novita', 'deepinfra'],
     'allow_fallbacks': True,
 }
+SMART_TIER_MODELS = frozenset({
+    SMART_MODEL,
+    'openrouter/z-ai/glm-5.3',
+    'openrouter/z-ai/glm-5.3-flashx',
+    'openrouter/z-ai/glm-5.1',
+})
+GPT_51_CODEX_MINI_PROVIDER_ROUTING = {'allow_fallbacks': True}
+GLM_53_PROVIDER_ROUTING = {
+    'quantizations': ['fp8', 'bf16', 'fp16'],
+    'order': ['novita', 'siliconflow', 'tenstorrent'],
+    'allow_fallbacks': True,
+}
+GLM_53_FLASHX_PROVIDER_ROUTING = {
+    'quantizations': ['fp8', 'bf16', 'fp16'],
+    'order': ['z-ai'],
+    'allow_fallbacks': True,
+}
 MODEL_PROVIDER_PREFS = {
     'openrouter/z-ai/glm-5.3-flash': GLM_53_FLASH_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.1': GLM_51_PROVIDER_ROUTING,
     'openrouter/deepseek/deepseek-v4.1-flash-1017': FP8_PROVIDER_ROUTING,
+    SMART_MODEL: GPT_51_CODEX_MINI_PROVIDER_ROUTING,
+    'openrouter/z-ai/glm-5.3': GLM_53_PROVIDER_ROUTING,
+    'openrouter/z-ai/glm-5.3-flashx': GLM_53_FLASHX_PROVIDER_ROUTING,
 }
 DEFAULT_REASONING_MAX_TOKENS = 2048
 LATE_TURN_REASONING_MAX_TOKENS = 1536
@@ -99,9 +124,14 @@ ERROR_SIGNAL_SUBSTRINGS = ('[AST PREFLIGHT ERROR', '[GUARD LOOP WARNING',
                            'could not be parsed as JSON', '[HARNESS_EDIT_HINT',
                            '[HARNESS PLATEAU GUARD',
                            '[COT INTEGRITY WARNING', '[SLOP GUARD WARNING')
-GLM_51_REASONING_MAX_TOKENS = DEFAULT_REASONING_MAX_TOKENS
+SMART_REASONING_MAX_TOKENS = 4096
+SMART_LATE_TURN_REASONING_MAX_TOKENS = 2560
+SMART_QUIET_LATE_TURN_REASONING_MAX_TOKENS = 2048
+SMART_ERROR_RECOVERY_REASONING_MAX_TOKENS = 4096
+SMART_MAX_TOKENS_CAP = 12288
+GLM_51_REASONING_MAX_TOKENS = SMART_REASONING_MAX_TOKENS
 DEFAULT_MAX_TOKENS_CAP = 8192
-GLM_51_MAX_TOKENS_CAP = DEFAULT_MAX_TOKENS_CAP
+GLM_51_MAX_TOKENS_CAP = SMART_MAX_TOKENS_CAP
 MODEL_REQUEST_CAPS = {
     'openrouter/z-ai/glm-5.3-flash': {
         'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
@@ -111,9 +141,15 @@ MODEL_REQUEST_CAPS = {
         'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
         'max_tokens_cap': DEFAULT_MAX_TOKENS_CAP,
     },
-    'openrouter/z-ai/glm-5.1': {
-        'reasoning_max_tokens': GLM_51_REASONING_MAX_TOKENS,
-        'max_tokens_cap': GLM_51_MAX_TOKENS_CAP,
+    **{
+        model: {
+            'reasoning_max_tokens': SMART_REASONING_MAX_TOKENS,
+            'late_turn_reasoning_max_tokens': SMART_LATE_TURN_REASONING_MAX_TOKENS,
+            'quiet_late_turn_reasoning_max_tokens': SMART_QUIET_LATE_TURN_REASONING_MAX_TOKENS,
+            'error_recovery_reasoning_max_tokens': SMART_ERROR_RECOVERY_REASONING_MAX_TOKENS,
+            'max_tokens_cap': SMART_MAX_TOKENS_CAP,
+        }
+        for model in SMART_TIER_MODELS
     },
     **{
         key: {
@@ -255,7 +291,13 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
         or reasoning_max_tokens is not None
         or fallback_teacher_model is not None
     )
-    if canonical in MODEL_REQUEST_CAPS:
+    local_upstream = upstream_mode in ("vllm", "openai", "llamacpp")
+    if local_upstream:
+        # Local/SML upstreams keep the default reasoning budget; smart-tier
+        # reasoning caps only apply to the OpenRouter control-plane path.
+        caps = {'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
+                'max_tokens_cap': DEFAULT_MAX_TOKENS_CAP}
+    elif canonical in MODEL_REQUEST_CAPS:
         caps = MODEL_REQUEST_CAPS[canonical]
     elif is_tenet_model and upstream_mode == "openrouter":
         caps = {'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
@@ -282,11 +324,14 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
                         for part in last['content']):
                     tool_result_last = True
             if error_hit:
-                rmax = min(base, ERROR_RECOVERY_REASONING_MAX_TOKENS)
+                rmax = min(base, caps.get('error_recovery_reasoning_max_tokens',
+                                          ERROR_RECOVERY_REASONING_MAX_TOKENS))
             elif tool_result_last and turn_index >= 4:
-                rmax = min(base, QUIET_LATE_TURN_REASONING_MAX_TOKENS)
+                rmax = min(base, caps.get('quiet_late_turn_reasoning_max_tokens',
+                                          QUIET_LATE_TURN_REASONING_MAX_TOKENS))
             else:
-                rmax = min(base, LATE_TURN_REASONING_MAX_TOKENS)
+                rmax = min(base, caps.get('late_turn_reasoning_max_tokens',
+                                          LATE_TURN_REASONING_MAX_TOKENS))
         else:
             rmax = caps.get('reasoning_max_tokens')
         if rmax:
@@ -317,7 +362,33 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
             elif cur_max is None or (type(cur_max) is int and cur_max > mcap):
                 payload['max_tokens'] = mcap
                 changed = True
+    if canonical.startswith('openrouter/openai/gpt-5') and 'temperature' in payload:
+        del payload['temperature']
+        changed = True
     return json.dumps(payload).encode('utf-8') if changed else body
+
+
+def is_smart_tier_model(model: str | None) -> bool:
+    """Return True for smart-tier models (teacher-class or explicit smart set)."""
+    if not isinstance(model, str):
+        return False
+    name = model.strip()
+    if not name:
+        return False
+    if is_local_or_sml_model(name):
+        return False
+    canonical = name if name.startswith('openrouter/') else 'openrouter/' + name
+    if canonical in SMART_TIER_MODELS:
+        return True
+    bare = canonical[len('openrouter/'):]
+    return bare in TEACHER_MODELS or canonical in TEACHER_MODELS
+
+
+def select_diff_critic_model(worker_model: str | None) -> str:
+    """Pick a cross-family critic model distinct from the worker's family."""
+    if isinstance(worker_model, str) and 'deepseek/' in worker_model:
+        return DEFAULT_MODEL
+    return DEFAULT_DIFF_CRITIC_MODEL
 
 
 class ProviderHealthStore:

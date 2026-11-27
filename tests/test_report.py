@@ -6,12 +6,14 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
 from pathlib import Path
 
 from harness import report, sandbox
+from harness import herdr
 from harness.cli import main as cli_main
 from harness.sandbox import load_workspace_lessons, record_repair_lesson
 
@@ -822,6 +824,123 @@ class SupersededTaskFunnelTest(unittest.TestCase):
         self.assertEqual(funnel["resolved_tasks"], 1)
         self.assertEqual(funnel["superseded_ok"], 0)
         self.assertEqual(funnel["unresolved_tasks"], 1)
+
+
+class RollingSloHealthTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self._tmp.name) / "state"
+        (self.state_dir / "runs").mkdir(parents=True)
+        self.now = time.time()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_run(self, name: str, result: dict) -> None:
+        run_dir = self.state_dir / "runs" / name
+        run_dir.mkdir(parents=True)
+        (run_dir / "result.json").write_text(
+            json.dumps(result), encoding="utf-8"
+        )
+
+    def test_healthy_with_clean_passes(self) -> None:
+        for i in range(12):
+            self._write_run(
+                f"clean-task-{i}-passed",
+                {
+                    "task_id": f"clean-task-{i}",
+                    "status": "validation_passed_review_required",
+                    "model": "test-model",
+                },
+            )
+        slo = report.compute_rolling_slo_health(self.state_dir, now=self.now)
+        self.assertEqual(slo["status"], "healthy")
+        self.assertEqual(slo["sample_size"], 12)
+        self.assertEqual(slo["clean_first_pass_rate"], 1.0)
+        self.assertEqual(slo["warnings"], [])
+
+    def test_threshold_breaches_trigger_warnings(self) -> None:
+        # 9 clean, 2 salvaged passes, plus 3 blocked zero-edit/failed runs -> 14 samples.
+        for i in range(9):
+            self._write_run(
+                f"clean-{i}-passed",
+                {"task_id": f"clean-{i}", "status": "validation_passed_review_required"},
+            )
+        self._write_run(
+            "salvage-a-passed",
+            {
+                "task_id": "salvage-a",
+                "status": "validation_passed_review_required",
+                "salvaged_from": "old",
+                "micro_repair_attempted": True,
+            },
+        )
+        self._write_run(
+            "salvage-b-passed",
+            {
+                "task_id": "salvage-b",
+                "status": "patch_ready_review_required",
+                "salvaged_from": "old2",
+            },
+        )
+        self._write_run(
+            "zero-edit-failed",
+            {
+                "task_id": "zero-edit",
+                "status": "blocked",
+                "hashes_before": {"/repo/a.py": "h1"},
+                "hashes_after": {"/repo/a.py": "h1"},
+            },
+        )
+        self._write_run(
+            "zero-edit-failed-2",
+            {
+                "task_id": "zero-edit-2",
+                "status": "blocked",
+                "hashes_before": {"/repo/b.py": "h2"},
+                "hashes_after": {"/repo/b.py": "h2"},
+            },
+        )
+        self._write_run(
+            "plain-failed",
+            {"task_id": "plain", "status": "blocked"},
+        )
+        slo = report.compute_rolling_slo_health(self.state_dir, now=self.now)
+        self.assertEqual(slo["sample_size"], 14)
+        self.assertIn("slo_clean_first_pass_low", slo["warnings"])
+        self.assertIn("slo_zero_edit_high", slo["warnings"])
+        self.assertIn("slo_salvage_high", slo["warnings"])
+        self.assertEqual(slo["status"], "degraded")
+
+    def test_plugin_inactive_immediately_critical(self) -> None:
+        self._write_run(
+            "one-run-passed",
+            {
+                "task_id": "one-run",
+                "status": "validation_passed_review_required",
+                "guard_heartbeat": {"inactive_warning": True},
+            },
+        )
+        slo = report.compute_rolling_slo_health(self.state_dir, now=self.now)
+        self.assertEqual(slo["sample_size"], 1)
+        self.assertIn("slo_guard_plugin_inactive", slo["warnings"])
+        self.assertEqual(slo["status"], "critical")
+        self.assertEqual(slo["guard_plugin_inactive_runs"], 1)
+
+    def test_markdown_and_herdr_dashboard_expose_slo(self) -> None:
+        for i in range(10):
+            self._write_run(
+                f"clean-{i}-passed",
+                {"task_id": f"clean-{i}", "status": "validation_passed_review_required"},
+            )
+        text = report.format_state_insights_markdown(self.state_dir, now=self.now)
+        self.assertIn("## Rolling SLO Health (Last 25 Runs)", text)
+        self.assertIn("- Status: HEALTHY", text)
+        herdr_state = Path(self._tmp.name) / "herdr"
+        shutil.copytree(self.state_dir, herdr_state)
+        payload = herdr.build_herdr_dashboard_data(herdr_state)
+        self.assertIn("slo_health", payload)
+        self.assertEqual(payload["slo_health"]["status"], "healthy")
 
 
 if __name__ == "__main__":

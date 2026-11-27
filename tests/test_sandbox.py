@@ -1814,6 +1814,90 @@ class SeatbeltSandboxTests(unittest.TestCase):
         self.assertEqual(out, {'verdict': 'pass', 'issues': [], 'skipped': True})
         urlopen_mock.assert_not_called()
 
+    def test_render_guard_plugin_includes_heartbeat_recorder(self):
+        import tempfile
+        from pathlib import Path
+        from harness.sandbox import render_guard_plugin, stage_guard_plugin
+
+        with tempfile.TemporaryDirectory() as td:
+            hb = Path(td) / 'hb.json'
+            text = render_guard_plugin(heartbeat_path=hb)
+            self.assertIn('recordGuardHeartbeat', text)
+            self.assertIn(str(hb.resolve()), text)
+            run_dir = Path(td) / 'run'
+            plugin = stage_guard_plugin(run_dir)
+            self.assertIn('guard_heartbeat.json', plugin.read_text())
+
+    def test_check_guard_plugin_heartbeat_warns_when_inactive(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from harness.sandbox import check_guard_plugin_heartbeat
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            hb_path = run_dir / '.opencode' / 'guard_heartbeat.json'
+
+            missing = check_guard_plugin_heartbeat(run_dir, files_changed=True, check_enabled=True)
+            self.assertTrue(missing['inactive_warning'])
+
+            hb_path.parent.mkdir(parents=True)
+            hb_path.write_text(json.dumps({'loaded': True, 'setup_calls': 1,
+                                           'hook_calls': 1, 'write_hook_calls': 0}))
+            zero = check_guard_plugin_heartbeat(run_dir, files_changed=True, check_enabled=True)
+            self.assertTrue(zero['inactive_warning'])
+
+            hb_path.write_text(json.dumps({'loaded': True, 'setup_calls': 1,
+                                           'hook_calls': 2, 'write_hook_calls': 1}))
+            active = check_guard_plugin_heartbeat(run_dir, files_changed=True, check_enabled=True)
+            self.assertFalse(active['inactive_warning'])
+
+            disabled = check_guard_plugin_heartbeat(run_dir, files_changed=True, check_enabled=False)
+            self.assertFalse(disabled['inactive_warning'])
+
+    def test_ensure_opencode_canary_uses_cache_until_fingerprint_changes(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from harness.sandbox import _guard_plugin_template_hash, ensure_opencode_canary
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / 'state'
+            state.mkdir()
+            cli = Path(td) / 'dummy_cli.py'
+            cli.write_text('#!/usr/bin/env python\n')
+            cache_path = state / 'opencode_canary.json'
+            cached = {'ok': True, 'cli_mtime_ns': cli.stat().st_mtime_ns,
+                      'plugin_hash': _guard_plugin_template_hash()}
+            cache_path.write_text(json.dumps(cached))
+
+            fresh = {'ok': True, 'reason': '', 'plugin_hash': 'fresh'}
+            with mock.patch('harness.sandbox.run_opencode_canary', return_value=fresh) as runner:
+                res = ensure_opencode_canary(cli=str(cli), state=state)
+            runner.assert_not_called()
+            self.assertTrue(res.get('ok'))
+
+            changed = dict(cached, plugin_hash='stale-hash')
+            cache_path.write_text(json.dumps(changed))
+            with mock.patch('harness.sandbox.run_opencode_canary', return_value=fresh) as runner:
+                res = ensure_opencode_canary(cli=str(cli), state=state)
+            runner.assert_called_once()
+            self.assertEqual(res, fresh)
+
+    def test_cli_canary_subcommand_exit_codes(self):
+        import tempfile
+        from unittest import mock
+        from harness.cli import main
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch('harness.sandbox.run_opencode_canary',
+                            return_value={'ok': True, 'plugin_hash': 'h'}):
+                self.assertEqual(main(['canary', '--state-dir', td, '--json']), 0)
+            with mock.patch('harness.sandbox.run_opencode_canary',
+                            return_value={'ok': False, 'reason': 'guard_plugin_inactive'}):
+                self.assertEqual(main(['canary', '--state-dir', td, '--json']), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
