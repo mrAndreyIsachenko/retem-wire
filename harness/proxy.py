@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -38,6 +38,7 @@ from .guards import (
     inject_edit_failure_hints,
     inject_read_guard_hints,
     prune_noisy_tool_outputs,
+    sql_equivalence_key,
     strip_stale_reasoning_blocks,
 )
 try:
@@ -77,6 +78,74 @@ def _strip_conflicting_builtin_patch_tools(payload: dict) -> bool:
     ]
     return True
 
+#: Read-only exploration tool names dropped on the last step / hard read-stall.
+_READONLY_TOOL_NAMES = frozenset({'read', 'glob', 'grep', 'list', 'ls', 'webfetch', 'websearch'})
+#: Mutating / final-answer tools that keep a narrowed tool set useful.
+_MUTATING_TOOL_NAMES = frozenset({'edit', 'write', 'multiedit', 'harness_multiedit',
+                                  'harness_apply_patch', 'submit'})
+
+
+def strip_provider_dollar_keys(obj):
+    """Recursively remove ``$``-prefixed dict keys (provider metadata such as
+    ``$schema`` / ``$FUNCTION_NAME`` / ``$defs``).
+
+    String values are never modified, so shell snippets like ``echo $HOME``
+    inside a ``command`` string survive. JSON string ``arguments`` inside
+    ``tool_calls`` are parsed, stripped at all nesting levels and re-serialized.
+    Returns ``obj`` (stripped in place).
+    """
+    if isinstance(obj, dict):
+        calls = obj.get('tool_calls')
+        if isinstance(calls, list):
+            for call in calls:
+                if not isinstance(call, dict) or not isinstance(call.get('function'), dict):
+                    continue
+                args = call['function'].get('arguments')
+                if isinstance(args, str):
+                    try:
+                        parsed = json.loads(args)
+                    except (UnicodeDecodeError, ValueError):
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        call['function']['arguments'] = json.dumps(
+                            strip_provider_dollar_keys(parsed), separators=(',', ':'))
+                elif isinstance(args, dict):
+                    strip_provider_dollar_keys(args)
+        for key in list(obj.keys()):
+            if isinstance(key, str) and key.startswith('$'):
+                del obj[key]
+            else:
+                strip_provider_dollar_keys(obj[key])
+    elif isinstance(obj, list):
+        for item in obj:
+            strip_provider_dollar_keys(item)
+    return obj
+
+
+def _narrow_tools_to_mutations_only(payload: dict) -> list[str]:
+    """Drop read-only exploration tools from ``payload['tools']`` when at least
+    one mutating/submit tool remains. Returns the removed tool names ([] when
+    unchanged, e.g. no mutating tool would be left)."""
+    tools = payload.get('tools')
+    if not isinstance(tools, list):
+        return []
+
+    def _tool_name(t):
+        if not isinstance(t, dict):
+            return None
+        name = t.get('function', {}).get('name') if isinstance(t.get('function'), dict) else None
+        name = name or t.get('name')
+        return name if isinstance(name, str) else None
+
+    names = [_tool_name(t) for t in tools]
+    if not any(name in _MUTATING_TOOL_NAMES for name in names):
+        return []
+    removed = [name for name in names if name in _READONLY_TOOL_NAMES]
+    if not removed:
+        return []
+    payload['tools'] = [t for t in tools if _tool_name(t) not in _READONLY_TOOL_NAMES]
+    return removed
+
 OPENROUTER_UPSTREAM = 'https://openrouter.ai/api/v1'
 GEN_ID_RE = re.compile(rb'"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"')
 STREAM_COST_RE = re.compile(rb'"usage"\s*:\s*\{[^{}]*"cost"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)')
@@ -110,11 +179,16 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                  host: str = '127.0.0.1', port: int = 0,
                  upstream_mode: str = 'openrouter', fallback_teacher_model: str | None = None,
                  max_context_tokens: int | None = None,
-                 sml_results_dir: str | Path | None = None):
+                 sml_results_dir: str | Path | None = None,
+                 max_steps: int | None = None,
+                 sql_unique_keys: Mapping[str, Collection[str]] | None = None):
         self.gate = gate
         self.upstream_url = upstream_url.rstrip('/')
         self.request_timeout = request_timeout
         self.default_model = default_model
+        self.max_steps = max_steps
+        self.sql_unique_keys = sql_unique_keys
+        self._rejected_fanout_sql_hashes: set[str] = set()
         self.reasoning_max_tokens = reasoning_max_tokens
         self.allowed_files = list(allowed_files or [])
         self.allowed_models = list(allowed_models) if allowed_models is not None else None
@@ -179,6 +253,7 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         with self._lock:
             self._turn_count = 0
             self._blocked_reason = None
+            self._rejected_fanout_sql_hashes.clear()
 
     def summary(self):
         with self._lock:
@@ -367,8 +442,41 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 payload = json.loads(body)
             except (UnicodeDecodeError, ValueError):
                 payload = None
-            if self.server.enforce_egress_guard and isinstance(payload, dict):
+            if isinstance(payload, dict):
+                # Strip provider ``$``-prefixed metadata keys from the outgoing
+                # payload (including JSON ``tool_calls[].function.arguments``).
+                strip_provider_dollar_keys(payload)
+                # H-1: strip conflicting bundled patch tools BEFORE serializing,
+                # so the forwarded ``body`` actually reflects the removal.
                 _strip_conflicting_builtin_patch_tools(payload)
+                body = json.dumps(payload).encode('utf-8')
+            if self.server.enforce_egress_guard:
+                # H-6: fail closed. Malformed/non-object JSON must never pass
+                # through when the egress guard is active.
+                if not isinstance(payload, dict):
+                    violations = ['payload_not_json_object' if body else 'empty_request_body']
+                    blocked_item = {'time': time.time(), 'reason': 'egress_guard_blocked',
+                                    'path': self.path, 'violations': violations}
+                    if task_id is not None:
+                        blocked_item['task_id'] = task_id
+                    with self.server._lock:
+                        self.server._blocked.append(blocked_item)
+                        if self.server._blocked_reason is None:
+                            self.server._blocked_reason = 'egress_guard_blocked'
+                    err_payload = json.dumps({'error': {'message': f"egress_guard_blocked: {'; '.join(violations)}",
+                                                        'type': 'egress_guard_blocked', 'code': 400,
+                                                        'violations': violations}}).encode('utf-8')
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(err_payload)))
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    try:
+                        self.wfile.write(err_payload)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
                 # H-81(b): automatic pre-compaction pass for oversized payloads
                 # so the egress guard can reject genuine policy violations
                 # instead of raw context-window size.
@@ -448,11 +556,20 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             messages = payload.get('messages') if isinstance(payload, dict) else None
             notices = []
             if self.server.enforce_readonly_sql and isinstance(messages, list):
+                with self.server._lock:
+                    scratch = set(self.server._rejected_fanout_sql_hashes)
+                # H-2: the guard compares and records ``sql_equivalence_key``
+                # digests, so work on an isolated copy under the lock and merge
+                # only the newly-rejected digests back into shared state.
                 if sql_errors := check_readonly_sql_tool_calls(
                     messages,
                     known_tables=self.server.known_tables,
                     require_prior_inspect=self.server.require_prior_inspect,
+                    unique_keys=self.server.sql_unique_keys,
+                    previously_rejected_sql_hashes=scratch,
                 ):
+                    with self.server._lock:
+                        self.server._rejected_fanout_sql_hashes |= scratch
                     notices.append(' '.join(f'[SQL GUARD ERROR: {err} — use read-only SELECT queries only]'
                                             for err in sql_errors))
                     self.server.tracer.record_span('guard.readonly_sql', kind='GUARDRAIL', status='ERROR',
@@ -521,6 +638,31 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                                                'harness.turn_index': turn_index})
                     effective_reasoning_max_tokens = min(
                         int(self.server.reasoning_max_tokens or 1024), 1024)
+            # Last step / hard read-stall: drop read-only exploration tools so
+            # the model can only mutate or submit.
+            raw_max_steps = self.headers.get('X-Harness-Max-Steps')
+            try:
+                effective_max_steps = int(raw_max_steps) if raw_max_steps else self.server.max_steps
+            except (TypeError, ValueError):
+                effective_max_steps = self.server.max_steps
+            hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=4)
+                          if isinstance(messages, list) else None)
+            narrow_tools = False
+            if effective_max_steps is not None and turn_index >= effective_max_steps - 1:
+                narrow_tools = True
+            elif isinstance(hard_stall, dict) and hard_stall.get('read_calls', 0) >= 5:
+                narrow_tools = True
+            if narrow_tools and isinstance(payload, dict):
+                removed_tools = _narrow_tools_to_mutations_only(payload)
+                if removed_tools:
+                    notices.append('[HARNESS TOOL NARROWING: last step / read stall — read-only tools %s removed; finish with an edit or submit]'
+                                   % ', '.join(removed_tools))
+                    self.server.tracer.record_span(
+                        'guard.last_turn_tool_narrowing', kind='GUARDRAIL', status='OK',
+                        attributes={'guardrail.name': 'last_turn_tool_narrowing',
+                                    'guardrail.removed_tools': ', '.join(removed_tools),
+                                    'harness.turn_index': turn_index})
+                    body = json.dumps(payload).encode('utf-8')
             if notices and messages:
                 last = messages[-1]
                 if isinstance(last, dict):
@@ -767,11 +909,32 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     if (self.server.health_store is not None
                             and self.server.sticky_provider == degraded_provider[0]):
                         self.server.health_store.set_sticky(degraded_provider[0], self.server.default_model)
-                self.send_response(status)
                 ctype = resp.headers.get('Content-Type')
+                is_sse = bool(ctype and 'event-stream' in ctype.lower())
+                # Preflight: for SSE streams, buffer leading keepalive/blank
+                # comment lines so a keepalive-only stall (upstream never sends
+                # the first real token) raises TimeoutError before we commit a
+                # response to the client -- letting the outer retry loop fail
+                # over to the next provider instead of hanging until
+                # worker_timeout.
+                stream_start = time.monotonic()
+                preflight_chunks: list[bytes] = []
+                if is_sse:
+                    while True:
+                        first_chunk = resp.readline()
+                        if not first_chunk:
+                            break
+                        if (first_chunk.strip() == b''
+                                or first_chunk.lstrip().startswith(b':')):
+                            preflight_chunks.append(first_chunk)
+                            if time.monotonic() - stream_start > float(self.server.request_timeout):
+                                raise TimeoutError('sse_first_token_timeout')
+                            continue
+                        preflight_chunks.append(first_chunk)
+                        break
+                self.send_response(status)
                 if ctype:
                     self.send_header('Content-Type', ctype)
-                is_sse = bool(ctype and 'event-stream' in ctype.lower())
                 if is_sse:
                     self.send_header('Cache-Control', 'no-cache')
                 self.send_header('Connection', 'close')
@@ -802,8 +965,23 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             if isinstance(cost, (int, float)):
                                 entry['stream_cost'] = float(cost)
 
+                # Feed preflight (keepalive/first real) chunks through the
+                # same stream processing path.
+                for pc in preflight_chunks:
+                    chunk = pc
+                    if entry is not None:
+                        stripped = chunk.strip()
+                        if stripped.startswith(b'data:'):
+                            raw_json = stripped[5:].strip()
+                            if raw_json and raw_json != b'[DONE]':
+                                try:
+                                    _apply_usage_obj(json.loads(raw_json))
+                                except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                                    pass
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
                 while True:
-                    # Never touch resp.fp.read1 directly: HTTPResponse.readline / read
+                    # Never touch resp.fp.read1 directly:
                     # decode upstream HTTP/1.1 Transfer-Encoding: chunked frames safely.
                     chunk = resp.readline() if is_sse else resp.read(4096)
                     if not chunk:
@@ -857,14 +1035,35 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     except ValueError:
                                         pass
                         tail = window[-160:]
+                    if is_sse or non_sse_chunks is None:
+                        try:
+                            self.wfile.write(chunk)
+                            self.wfile.flush()
+                        except OSError:
+                            if entry is not None:
+                                with self.server._lock:
+                                    entry['error'] = 'client_disconnected'
+                            break
+                if not chunk and non_sse_chunks:
+                    # Buffered non-SSE JSON response: strip provider `$`-keys
+                    # (e.g. `$FUNCTION_NAME` inside tool-call arguments) before
+                    # writing the body to the client.
+                    raw = b''.join(non_sse_chunks)
                     try:
-                        self.wfile.write(chunk)
+                        obj = json.loads(raw)
+                    except (UnicodeDecodeError, ValueError):
+                        obj = None
+                    if isinstance(obj, dict):
+                        _apply_usage_obj(obj)
+                        strip_provider_dollar_keys(obj)
+                        raw = json.dumps(obj).encode('utf-8')
+                    try:
+                        self.wfile.write(raw)
                         self.wfile.flush()
                     except OSError:
                         if entry is not None:
                             with self.server._lock:
                                 entry['error'] = 'client_disconnected'
-                        break
                 if time.monotonic() - req_start > _effective_latency_threshold():
                     _mark_degraded(degraded_provider[0])
                 elif status == 200:
@@ -954,7 +1153,8 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                      host: str = '127.0.0.1', port: int = 0,
                      upstream_mode: str = 'openrouter', fallback_teacher_model: str | None = None,
                      max_context_tokens: int | None = None,
-                     sml_results_dir: str | Path | None = None):
+                     sml_results_dir: str | Path | None = None,
+                     max_steps: int | None = None):
     srv = OpenRouterGuardProxy(gate, upstream_url=upstream_url, request_timeout=request_timeout,
                                default_model=default_model, reasoning_max_tokens=reasoning_max_tokens,
                                allowed_files=allowed_files, health_store=health_store, tracer=tracer,
@@ -964,7 +1164,8 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                                host=host, port=int(port),
                                upstream_mode=upstream_mode, fallback_teacher_model=fallback_teacher_model,
                                max_context_tokens=max_context_tokens,
-                               sml_results_dir=sml_results_dir)
+                               sml_results_dir=sml_results_dir,
+                               max_steps=max_steps)
     thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     thread.start()
     try:

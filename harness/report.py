@@ -17,6 +17,7 @@ import statistics
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
 
 from harness.guards import (
@@ -2140,7 +2141,8 @@ def backfill_salvaged_runs(state_dir: str | Path, *, dry_run: bool = False) -> l
     return salvaged
 
 
-def backfill_repair_lessons(state_dir: str | Path, *, dry_run: bool = False) -> list[dict]:
+def backfill_repair_lessons(state_dir: str | Path, *, dry_run: bool = False,
+                            include_audit: bool = False) -> list[dict] | tuple[list[dict], dict]:
     """Retroactively backfill repair lessons from micro_repair runs (H-82).
 
     Scans ``<state_dir>/runs/*/result.json`` in chronological order and, for
@@ -2155,6 +2157,7 @@ def backfill_repair_lessons(state_dir: str | Path, *, dry_run: bool = False) -> 
     from harness.sandbox import (
         _extract_patch_fix_summary,
         _lesson_error_signature,
+        audit_workspace_lessons,
         record_repair_lesson,
         resolve_project_identity,
     )
@@ -2339,4 +2342,165 @@ def backfill_repair_lessons(state_dir: str | Path, *, dry_run: bool = False) -> 
             ),
         )
 
+    if include_audit and lessons_path.is_file():
+        # H-4: infer a common workspace root from the collected task dirs so
+        # the audit can classify absent (moved/deleted) lessons correctly.
+        # A single known task dir wins over the inferred common root.
+        workspace_root = None
+        task_dirs = [
+            str(r.get("task_dir") or "")
+            for r in results
+            if str(r.get("task_dir") or "")
+        ]
+        unique_dirs = sorted({str(Path(d).resolve()) for d in task_dirs})
+        if len(unique_dirs) == 1:
+            workspace_root = unique_dirs[0]
+        elif task_dirs:
+            # Fall through to the common-prefix inference below.
+            try:
+                common = os.path.commonpath(task_dirs)
+                if os.path.isdir(common):
+                    workspace_root = common
+            except ValueError:
+                workspace_root = None
+        return results, audit_workspace_lessons(
+            lessons_path, workspace_root, apply=False)
+
+    return results
+
+
+def backfill_repair_lessons_with_audit(state_dir: str | Path, *, dry_run: bool = False) -> tuple[list[dict], dict]:
+    """Backfill repair lessons and run the workspace-lessons audit.
+
+    Returns ``(records, audit)`` where ``records`` is the same list
+    ``backfill_repair_lessons`` returns and ``audit`` is the summary dict from
+    ``audit_workspace_lessons`` (counts are zeroed when no lessons file exists).
+    """
+    results = backfill_repair_lessons(
+        state_dir, dry_run=dry_run, include_audit=True)
+    if isinstance(results, tuple):
+        return results
+    return results, {"counts": {"supported": 0, "absent": 0, "superseded": 0,
+                                "contradicts": 0, "total": 0}, "records": []}
+
+
+_TOKEN_RE = re.compile(r"[a-z0-9_]+")
+
+
+def _transcript_message_text(msg: dict) -> str:
+    """Extract searchable text from a transcript message (stdlib-only)."""
+    parts: list[str] = []
+    content = msg.get("content")
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                for key in ("text", "content", "output"):
+                    val = block.get(key)
+                    if isinstance(val, str):
+                        parts.append(val)
+    tool_calls = msg.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for call in tool_calls:
+            if isinstance(call, dict):
+                fn = call.get("function")
+                if isinstance(fn, dict):
+                    name = fn.get("name")
+                    if isinstance(name, str):
+                        parts.append(name)
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        parts.append(args)
+                    elif isinstance(args, dict):
+                        parts.append(json.dumps(args, default=str))
+    return "\n".join(parts)
+
+
+def search_run_transcript(
+    messages: Sequence[dict],
+    query: str,
+    *,
+    top_k: int = 5,
+    neighbor_window: int = 1,
+) -> list[dict]:
+    """Search a run transcript for ``query`` with neighbor-window expansion.
+
+    Direct hits are selected by a BM25-lite IDF-weighted TF score over rare
+    tokens (case-insensitive, stdlib-only). Up to ``top_k`` direct hits are
+    returned; each hit is expanded by ``±neighbor_window`` adjacent indices
+    without consuming the ``top_k`` budget. The result is sorted strictly by
+    ``turn_index`` ascending, with each message annotated ``turn_index`` and
+    ``is_direct_hit``.
+    """
+    msgs = [m for m in (messages or []) if isinstance(m, dict)]
+    n = len(msgs)
+    if n == 0:
+        return []
+
+    # Assign turn_index (explicit int beats positional index).
+    turn_indices: list[int] = []
+    for idx, msg in enumerate(msgs):
+        explicit = msg.get("turn_index")
+        turn_indices.append(explicit if isinstance(explicit, int) and not isinstance(explicit, bool) else idx)
+
+    texts = [_transcript_message_text(m) for m in msgs]
+    doc_tokens = [_TOKEN_RE.findall(t.lower()) for t in texts]
+
+    # Document frequency for IDF weighting.
+    df: Counter[str] = Counter()
+    for toks in doc_tokens:
+        df.update(set(toks))
+
+    query_tokens = _TOKEN_RE.findall(str(query or "").lower())
+    if not query_tokens:
+        return []
+
+    def idf(token: str) -> float:
+        # Rare tokens dominate; unseen tokens score highest.
+        return math.log(1.0 + (n + 1.0) / (1.0 + df.get(token, 0)))
+
+    # BM25-lite length normalization: shorter documents with the same term
+    # frequency score higher, so a concise exact match beats a bloated one.
+    avgdl = (sum(len(toks) for toks in doc_tokens) / n) if n else 0.0
+    k1 = 1.2
+    b = 0.75
+
+    scores: list[float] = []
+    for toks in doc_tokens:
+        tf: Counter[str] = Counter(toks)
+        dl = len(toks)
+        norm = 1.0 - b + b * (dl / avgdl if avgdl > 0 else 0.0)
+        score = 0.0
+        for token in set(query_tokens):
+            count = tf.get(token, 0)
+            if count > 0:
+                denom = count + k1 * norm
+                score += idf(token) * (count * (k1 + 1.0) / denom if denom > 0 else 0.0)
+        scores.append(score)
+
+    # Direct hits: top_k highest-scoring messages with score > 0.
+    hit_indices = [
+        idx for idx, score in enumerate(scores) if score > 0.0
+    ]
+    hit_indices.sort(key=lambda idx: (-scores[idx], idx))
+    direct = set(hit_indices[:max(0, top_k)])
+
+    # Neighbor expansion — never reduces the top_k direct-hit budget.
+    window = max(0, int(neighbor_window))
+    selected: set[int] = set(direct)
+    for idx in list(direct):
+        for delta in range(-window, window + 1):
+            neighbor = idx + delta
+            if 0 <= neighbor < n:
+                selected.add(neighbor)
+
+    results: list[dict] = []
+    for idx in sorted(selected, key=lambda i: turn_indices[i]):
+        out = dict(msgs[idx])
+        out["turn_index"] = turn_indices[idx]
+        out["is_direct_hit"] = idx in direct
+        results.append(out)
     return results

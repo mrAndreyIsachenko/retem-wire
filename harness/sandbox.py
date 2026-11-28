@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -2658,28 +2659,43 @@ def _is_test_file_path(path) -> bool:
             or '/tests/' in p)
 
 
-def _check_salvage_completeness(task: dict, run_dir, hashes_before: dict, hashes_after: dict) -> str | None:
+def _check_salvage_completeness(task: dict, run_dir, hashes_before: dict, hashes_after: dict, *, semantic_critic_passed: bool = False) -> str | None:
     """Return a salvage-completeness issue string, or None when salvage looks complete."""
     non_test_files = [p for p in (task.get('files') or ()) if not _is_test_file_path(p)]
-    if len(non_test_files) >= 2:
+    if len(non_test_files) >= 2 and not semantic_critic_passed:
         modified = [p for p in non_test_files if hashes_after.get(p) != hashes_before.get(p)]
         if modified and len(modified) < len(non_test_files):
             return 'salvage_untouched_target_files'
     log_path = Path(run_dir) / 'worker.log'
-    if log_path.is_file():
+    if log_path.is_file() and not semantic_critic_passed:
         text = ''
         try:
+            found_text = False
             for line in reversed(log_path.read_text(encoding='utf-8', errors='replace').splitlines()):
-                if '"type":"text"' not in line and "'type': 'text'" not in line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except ValueError:
-                    continue
-                part = obj.get('part') or {}
-                if isinstance(part, dict) and part.get('type') == 'text':
-                    text = str(part.get('text') or '').strip()
-                    break
+                if not found_text and ('"type":"text"' in line or "'type': 'text'" in line):
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    part = obj.get('part') or {}
+                    if isinstance(part, dict) and part.get('type') == 'text':
+                        text = str(part.get('text') or '').strip()
+                        found_text = True
+                if '"type":"tool"' in line or "'type': 'tool'" in line:
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    part = obj.get('part') or {}
+                    if isinstance(part, dict) and part.get('type') == 'tool':
+                        tool_name = str(part.get('tool') or '').lower()
+                        status = str(part.get('status') or '').lower()
+                        if (tool_name in ('edit', 'write', 'multiedit',
+                                          'harness_multiedit', 'harness_apply_patch')
+                                and status == 'completed'):
+                            # A completed edit ran after the last prose block:
+                            # salvage is complete.
+                            return None
         except OSError:
             text = ''
         if text and (text.endswith(':') or re.search(
@@ -3330,16 +3346,29 @@ def _extract_patch_fix_summary(patch_text: str, max_chars: int = 120) -> str:
 
 
 def record_repair_lesson(state_dir, task, failed_test_log, repaired_files,
-                         patch_text='') -> None:
+                         patch_text='', status='ok') -> str | None:
+    """H-76 wrapper: hold the flock across the full read-modify-write cycle."""
+    with _lessons_lock(Path(state_dir) / 'lessons.jsonl'):
+        return _record_repair_lesson_impl(
+            state_dir, task, failed_test_log, repaired_files,
+            patch_text=patch_text, status=status)
+
+
+def _record_repair_lesson_impl(state_dir, task, failed_test_log, repaired_files,
+                               patch_text='', status='ok') -> str | None:
     """H-76: append a compact repair lesson to ``lessons.jsonl`` (deduplicated).
 
     Skips writing when an identical ``(task_dir, error_signature)`` pair is
-    already recorded, or when the log carries no actionable error signature
-    (e.g. passing pytest output).
+    already recorded with the same (or missing) ``fix_summary``, or when the
+    log carries no actionable error signature (e.g. passing pytest output).
+    When an existing active lesson for the same signature carries a
+    *different* non-empty ``fix_summary`` (and ``status == 'ok'``), the old
+    lesson is marked ``superseded_by`` (rewritten atomically) and a revised
+    lesson is appended. Returns the new ``lesson_id`` or ``None`` when skipped.
     """
     signature = _lesson_error_signature(failed_test_log)
     if not signature:
-        return
+        return None
     state = Path(state_dir)
     task_dir = str(task.get('task_dir') or task.get('directory') or '')
     identity_files = [str(f) for f in (repaired_files or [])] or [
@@ -3357,6 +3386,7 @@ def record_repair_lesson(state_dir, task, failed_test_log, repaired_files,
                 rel = str(item)
         files.append(rel)
     lessons_path = state / 'lessons.jsonl'
+    existing_recs: list[dict] = []
     if lessons_path.is_file():
         for line in lessons_path.read_text(encoding='utf-8', errors='replace').splitlines():
             if not line.strip():
@@ -3365,20 +3395,40 @@ def record_repair_lesson(state_dir, task, failed_test_log, repaired_files,
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(rec, dict):
+            if isinstance(rec, dict):
+                existing_recs.append(rec)
+    match_idx = None
+    for idx, rec in enumerate(existing_recs):
+        if str(rec.get('error_signature') or '') != signature:
+            continue
+        # Active lessons only; inactive/superseded ones never dedupe.
+        if rec.get('inactive') or rec.get('superseded_by'):
+            continue
+        # H-84: dedupe by (project_id, signature); fall back to
+        # (task_dir, signature) for records written before project_id.
+        rec_project = str(rec.get('project_id') or '')
+        if rec_project:
+            if rec_project != project_id:
                 continue
-            if str(rec.get('error_signature') or '') != signature:
-                continue
-            # H-84: dedupe by (project_id, signature); fall back to
-            # (task_dir, signature) for records written before project_id.
-            rec_project = str(rec.get('project_id') or '')
-            if rec_project:
-                if rec_project == project_id:
-                    return
-            elif str(rec.get('task_dir') or '') == task_dir:
-                return
+        elif str(rec.get('task_dir') or '') == task_dir:
+            match_idx = idx
+            break
+        else:
+            continue
+        match_idx = idx
+        break
+    timestamp = datetime.now(timezone.utc).isoformat()
+    fix_summary = ''
+    if patch_text:
+        fix_summary = _extract_patch_fix_summary(patch_text) or ''
+    import hashlib
+    lesson_id = (
+        f"{timestamp}::{project_id or task_dir}::"
+        f"{hashlib.sha256((timestamp + signature + fix_summary).encode('utf-8')).hexdigest()[:10]}"
+    )
     record = {
-        'timestamp': datetime.now(timezone.utc).isoformat(),
+        'timestamp': timestamp,
+        'lesson_id': lesson_id,
         'task_id': task.get('task_id', ''),
         'task_dir': task_dir,
         'project_id': project_id,
@@ -3387,12 +3437,219 @@ def record_repair_lesson(state_dir, task, failed_test_log, repaired_files,
         'error_signature': signature,
         'model': task.get('model'),
     }
-    if patch_text:
-        fix_summary = _extract_patch_fix_summary(patch_text)
-        if fix_summary:
-            record['fix_summary'] = fix_summary
+    if fix_summary:
+        record['fix_summary'] = fix_summary
+    if match_idx is not None:
+        old = existing_recs[match_idx]
+        old_summary = str(old.get('fix_summary') or '').strip()
+        if status == 'ok' and fix_summary and not old_summary:
+            # H-4: the existing lesson carries no fix_summary yet — fill it
+            # in instead of dropping the newly learned one.
+            old['fix_summary'] = fix_summary
+            old['files'] = files or old.get('files')
+            _atomic_write_jsonl(
+                lessons_path,
+                ''.join(json.dumps(r) + '\n' for r in existing_recs))
+            return str(old.get('lesson_id') or lesson_id)
+        if status == 'ok' and fix_summary and old_summary and old_summary != fix_summary:
+            # Supersede the stale revision and append the corrected one.
+            old['superseded_by'] = lesson_id
+            _atomic_write_jsonl(
+                lessons_path,
+                ''.join(json.dumps(r) + '\n' for r in existing_recs)
+                + json.dumps(record) + '\n')
+            return lesson_id
+        return None
     with lessons_path.open('a', encoding='utf-8') as fh:
         fh.write(json.dumps(record) + '\n')
+    return lesson_id
+
+
+#: Paths whose ``.lock`` file is currently held by this thread (re-entrancy
+#: guard so ``_atomic_write_jsonl`` does not self-deadlock under a held lock).
+_LOCKED_PATHS = threading.local()
+
+
+@contextmanager
+def _lessons_lock(path):
+    """Hold ``<path>.lock`` across a whole read-modify-write cycle."""
+    import fcntl
+    lock_path = Path(path).with_name(Path(path).name + '.lock')
+    fh = lock_path.open('w')
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    held = getattr(_LOCKED_PATHS, 'paths', None)
+    if held is None:
+        held = set()
+        _LOCKED_PATHS.paths = held
+    held.add(str(lock_path))
+    try:
+        yield
+    finally:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        fh.close()
+        held.discard(str(lock_path))
+
+
+def _atomic_write_jsonl(path, text: str) -> None:
+    """H-4: atomic JSONL rewrite with a unique temp name plus ``flock`` so
+    concurrent workers never clobber a shared ``.tmp`` file."""
+    import threading
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - non-POSIX fallback
+        fcntl = None
+    path = Path(path)
+    tmp_path = path.with_name(
+        f'{path.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+    if fcntl is None:
+        tmp_path.write_text(text, encoding='utf-8')
+        os.replace(tmp_path, path)
+        return
+    lock_path = path.with_name(path.name + '.lock')
+    if str(lock_path) in getattr(_LOCKED_PATHS, 'paths', set()):
+        # Lock already held by this thread (whole-cycle lock); never
+        # self-deadlock on a second flock of the same lock file.
+        tmp_path.write_text(text, encoding='utf-8')
+        os.replace(tmp_path, path)
+        return
+    with lock_path.open('w') as lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
+            tmp_path.write_text(text, encoding='utf-8')
+            os.replace(tmp_path, path)
+        finally:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+
+
+def audit_workspace_lessons(lessons_path, workspace_root=None, *,
+                            apply: bool = False) -> dict:
+    """H-86 wrapper: hold the flock across the full read-modify-write cycle."""
+    from contextlib import nullcontext
+    lock_ctx = _lessons_lock(lessons_path) if apply else nullcontext()
+    with lock_ctx:
+        return _audit_workspace_lessons_impl(
+            lessons_path, workspace_root=workspace_root, apply=apply)
+
+
+def _audit_workspace_lessons_impl(lessons_path, workspace_root=None, *,
+                                  apply: bool = False) -> dict:
+    """Audit ``lessons.jsonl`` for staleness, supersession, and contradictions.
+
+    Classifies every lesson record into ``supported``, ``absent`` (all
+    referenced files missing under ``workspace_root``), ``superseded``
+    (``superseded_by`` set, self-loop, or cycle), or ``contradicts`` (another
+    active lesson shares ``(project_id, files, error_signature)`` with a
+    different non-empty ``fix_summary``). Returns counts plus per-record
+    details. With ``apply=True`` the file is atomically rewritten marking
+    ``absent``/``superseded`` records ``inactive: True``.
+    """
+    import hashlib
+
+    path = Path(lessons_path)
+    counts = {
+        'supported': 0, 'absent': 0, 'superseded': 0,
+        'contradicts': 0, 'total': 0,
+    }
+    records_out: list[dict] = []
+    recs: list[dict] = []
+    if path.is_file():
+        try:
+            for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    recs.append(rec)
+        except OSError:
+            pass
+    counts['total'] = len(recs)
+    id_to_idx: dict[str, int] = {}
+    for idx, rec in enumerate(recs):
+        lid = str(rec.get('lesson_id') or '')
+        if lid and lid not in id_to_idx:
+            id_to_idx[lid] = idx
+
+    def _in_supersede_cycle(idx: int) -> bool:
+        seen: set[str] = set()
+        cur = idx
+        while True:
+            sb = str(recs[cur].get('superseded_by') or '')
+            if not sb:
+                return False
+            if sb in seen:
+                return True
+            seen.add(sb)
+            nxt = id_to_idx.get(sb)
+            if nxt is None:
+                return False
+            cur = nxt
+
+    root = Path(workspace_root).resolve() if workspace_root else None
+    statuses: list[str] = []
+    file_lists: list[list[str]] = []
+    for idx, rec in enumerate(recs):
+        files_raw = [str(f) for f in (rec.get('files') or []) if str(f).strip()]
+        file_lists.append(files_raw)
+        if bool(files_raw) and root is not None and not any(
+            (Path(f) if Path(f).is_absolute() else root / f).exists()
+            for f in files_raw
+        ):
+            status = 'absent'
+        elif bool(rec.get('superseded_by')) or _in_supersede_cycle(idx):
+            status = 'superseded'
+        elif rec.get('inactive'):
+            # Already-disabled records are neither supported nor stale.
+            status = 'supported'
+        else:
+            status = ''
+        statuses.append(status)
+
+    # Contradiction detection across active (non-absent/superseded/inactive).
+    groups: dict[tuple, set[str]] = {}
+    for idx, rec in enumerate(recs):
+        if statuses[idx]:
+            continue
+        if rec.get('inactive'):
+            continue
+        key = (
+            str(rec.get('project_id') or ''),
+            tuple(sorted(file_lists[idx])),
+            str(rec.get('error_signature') or ''),
+        )
+        fix_summary = str(rec.get('fix_summary') or '').strip()
+        if fix_summary:
+            groups.setdefault(key, set()).add(fix_summary)
+    contradict_keys = {key for key, summaries in groups.items() if len(summaries) > 1}
+
+    for idx, rec in enumerate(recs):
+        if not statuses[idx] and rec.get('inactive') is not True:
+            key = (
+                str(rec.get('project_id') or ''),
+                tuple(sorted(file_lists[idx])),
+                str(rec.get('error_signature') or ''),
+            )
+            if key in contradict_keys:
+                statuses[idx] = 'contradicts'
+        status = statuses[idx] or 'supported'
+        counts[status] = counts.get(status, 0) + 1
+        records_out.append({
+            'index': idx,
+            'lesson_id': str(rec.get('lesson_id') or ''),
+            'status': status,
+        })
+
+    if apply and path.is_file():
+        mutated = False
+        for idx, rec in enumerate(recs):
+            if statuses[idx] in ('absent', 'superseded') and not rec.get('inactive'):
+                rec['inactive'] = True
+                mutated = True
+        if mutated:
+            _atomic_write_jsonl(path, ''.join(json.dumps(r) + '\n' for r in recs))
+    return {'counts': counts, 'records': records_out}
 
 
 def load_workspace_lessons(state_dir, task_dir, files=None, max_items=3, max_chars=600) -> str:
@@ -3418,6 +3675,10 @@ def load_workspace_lessons(state_dir, task_dir, files=None, max_items=3, max_cha
         except ValueError:
             continue
         if not isinstance(rec, dict):
+            continue
+        # H-91: skip stale lessons — disabled or superseded (absent files are
+        # marked inactive=True by audit_workspace_lessons(..., apply=True)).
+        if rec.get('inactive') or rec.get('superseded_by'):
             continue
         rec_files_raw = [str(f) for f in (rec.get('files') or []) if str(f).strip()]
         rec_project_id, rec_subprojects_raw = resolve_project_identity(
@@ -3899,7 +4160,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             fallback_teacher_model=task.get('fallback_teacher_model'),
                             enforce_egress_guard=task.get('enforce_egress_guard', True),
                             enforce_readonly_sql=task.get('enforce_readonly_sql', False),
-                            upstream_mode=task.get('upstream_mode', 'openrouter')))
+                            upstream_mode=task.get('upstream_mode', 'openrouter'),
+                            max_steps=task.get('max_steps')))
                     base_url = (proxy.base_url if proxy is not None
                                 else ('http://127.0.0.1:9/api/v1' if (check and is_real_cli) else None))
                     preflight(cli, task, run_dir, base_url=base_url, check=check)
@@ -4219,7 +4481,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 raise GuardError('reward_hacking_detected')
                             if salvage_candidate is not None or repair_salvage_reason is not None:
                                 salvage_issue = _check_salvage_completeness(
-                                    task, run_dir, result.get('hashes_before') or {}, _fh(task['files']))
+                                    task, run_dir, result.get('hashes_before') or {}, _fh(task['files']),
+                                    semantic_critic_passed=(result.get('diff_critic_verdict') == 'pass'))
                                 if salvage_issue:
                                     event(run_dir, 'salvage_rejected', issue=salvage_issue)
                                     raise GuardError(salvage_candidate or repair_salvage_reason or salvage_issue)
@@ -4262,7 +4525,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                           file=ro_path)
                         if salvage_candidate is not None and not result.get('salvaged_from'):
                             salvage_issue = _check_salvage_completeness(
-                                task, run_dir, result.get('hashes_before') or {}, _fh(task['files']))
+                                task, run_dir, result.get('hashes_before') or {}, _fh(task['files']),
+                                semantic_critic_passed=(result.get('diff_critic_verdict') == 'pass'))
                             if salvage_issue:
                                 event(run_dir, 'salvage_rejected', issue=salvage_issue)
                                 raise GuardError(salvage_candidate)
@@ -4872,7 +5136,59 @@ def validate_plan(raw_plan):
 _PLAN_SUCCESS_STATUSES = ('validation_passed_review_required',
                           'patch_ready_review_required', 'succeeded')
 
-def _sync_plan_artifacts(node_id, res, plan_dir, node_files=()):
+class OrderedCommitQueue:
+    """H-66: ordered commit slots across parallel wave threads (stdlib only).
+
+    Positions ``0..total-1`` commit strictly in index order. A position whose
+    ``fn()`` raises, or which is explicitly abandoned (e.g. a blocked node or
+    a ``git apply --check`` conflict), becomes terminal immediately so later
+    positions never strand on ``Condition.wait``.
+    """
+
+    _TERMINAL = ('committed', 'abandoned')
+
+    def __init__(self, total: int):
+        self._total = int(total)
+        self._cond = threading.Condition()
+        self._states = ['pending'] * self._total
+
+    def _require_position(self, position: int) -> None:
+        if not 0 <= int(position) < self._total:
+            raise IndexError('commit position out of range')
+
+    def _ready(self, position: int) -> bool:
+        return all(state in self._TERMINAL
+                   for state in self._states[:position])
+
+    def commit(self, position: int, fn):
+        """Run ``fn()`` after all earlier positions are terminal, in order."""
+        self._require_position(position)
+        with self._cond:
+            while not self._ready(position):
+                self._cond.wait()
+        try:
+            result = fn()
+        except BaseException:
+            with self._cond:
+                if self._states[position] == 'pending':
+                    self._states[position] = 'abandoned'
+                self._cond.notify_all()
+            raise
+        with self._cond:
+            if self._states[position] == 'pending':
+                self._states[position] = 'committed'
+            self._cond.notify_all()
+        return result
+
+    def abandon(self, position: int) -> None:
+        """Mark ``position`` terminal without running its commit."""
+        self._require_position(position)
+        with self._cond:
+            if self._states[position] == 'pending':
+                self._states[position] = 'abandoned'
+            self._cond.notify_all()
+
+def _sync_plan_artifacts(node_id, res, plan_dir, node_files=(), stage=False):
     """Sync un-applied changes.patch / after/ files from a worktree run into the plan directory.
 
     ``res['artifact']`` may be either:
@@ -4920,6 +5236,22 @@ def _sync_plan_artifacts(node_id, res, plan_dir, node_files=()):
         after = artifact.get('after') or {}
         for path, content in after.items():
             after_items.append((str(Path(plan_dir) / path), content))
+    if stage:
+        # H-7: staging mode — validate the patch read-only and return the
+        # payload ``(conflict_or_None, (patch, after_items))`` without
+        # touching ``plan_dir`` so a failed sibling cannot leak changes.
+        conflict = None
+        if patch:
+            proc = subprocess.run(['git', 'apply', '--check', '-'],
+                                  input=patch, cwd=plan_dir, capture_output=True,
+                                  text=True)
+            if proc.returncode != 0:
+                reverse = subprocess.run(['git', 'apply', '--reverse', '--check', '-'],
+                                         input=patch, cwd=plan_dir, capture_output=True,
+                                         text=True)
+                if reverse.returncode != 0:
+                    conflict = 'worktree_patch_conflict'
+        return (conflict, (patch, after_items))
     for path, content in after_items:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -4942,6 +5274,24 @@ def _sync_plan_artifacts(node_id, res, plan_dir, node_files=()):
                                      text=True)
             if reverse.returncode != 0:
                 return 'worktree_patch_conflict'
+    return None
+
+
+def _apply_staged_plan_artifacts(payload, plan_dir):
+    """H-7: apply a staged ``(patch, after_items)`` payload to ``plan_dir``."""
+    patch, after_items = payload
+    for path, content in after_items:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_file() and target.read_text() == content:
+            continue
+        target.write_text(content)
+    if patch:
+        proc = subprocess.run(['git', 'apply', '-'],
+                              input=patch, cwd=plan_dir, capture_output=True,
+                              text=True)
+        if proc.returncode != 0:
+            return 'worktree_patch_conflict'
     return None
 
 def execute_plan(raw_plan, *, runner=execute, state=None):
@@ -4977,6 +5327,12 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
         except Exception:
             pass
         results = {}
+        wave_conflicts = {}
+        already_synced = set()
+        # H-7: staged payloads are only applied once the whole wave is
+        # confirmed successful; initialize for single-node waves too.
+        parallel_nodes = []
+        staged_payloads: dict[int, tuple] = {}
         if len(wave) == 1:
             try:
                 results[wave[0]['task_id']] = actual_runner(dict(wave[0]))
@@ -4990,18 +5346,62 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
                 node_copy = dict(node)
                 node_copy['worktree'] = True
                 parallel_nodes.append(node_copy)
+            commit_queue = OrderedCommitQueue(total=len(parallel_nodes))
+            already_synced = set()
+            staged_payloads: dict[int, tuple] = {}
+
+            def _run_and_commit(position, node):
+                try:
+                    res = actual_runner(dict(node))
+                except Exception as exc:  # noqa: BLE001
+                    commit_queue.abandon(position)
+                    return ({'task_id': node['task_id'], 'status': 'blocked',
+                             'reason': str(exc) if isinstance(exc, GuardError)
+                             else type(exc).__name__}, None, None)
+                if res.get('status') not in _PLAN_SUCCESS_STATUSES:
+                    commit_queue.abandon(position)
+                    return res, None, None
+
+                def _stage():
+                    # H-7: stage the payload instead of applying it directly
+                    # to plan['directory']; a failed sibling node must never
+                    # leak this node's patch into the shared tree.
+                    return _sync_plan_artifacts(
+                        node['task_id'], res, plan['directory'],
+                        node_files=node.get('files', ()), stage=True)
+
+                try:
+                    staged = commit_queue.commit(position, _stage)
+                except Exception as exc:  # noqa: BLE001
+                    commit_queue.abandon(position)
+                    return ({'task_id': node['task_id'], 'status': 'blocked',
+                             'reason': str(exc) if isinstance(exc, GuardError)
+                             else type(exc).__name__}, None, None)
+                conflict, payload = staged
+                return res, payload, conflict
+
             with concurrent.futures.ThreadPoolExecutor(
                     max_workers=plan['max_parallel']) as pool:
-                futures = {pool.submit(actual_runner, dict(n)): n
-                           for n in parallel_nodes}
-                for fut, node in futures.items():
+                futures = {pool.submit(_run_and_commit, pos, n): (pos, n)
+                           for pos, n in enumerate(parallel_nodes)}
+                for fut, (pos, node) in futures.items():
                     try:
-                        results[node['task_id']] = fut.result()
+                        res, payload, conflict = fut.result()
                     except Exception as exc:  # noqa: BLE001
-                        results[node['task_id']] = {
+                        commit_queue.abandon(pos)
+                        res, payload, conflict = {
                             'task_id': node['task_id'], 'status': 'blocked',
                             'reason': str(exc) if isinstance(exc, GuardError)
-                            else type(exc).__name__}
+                            else type(exc).__name__}, None, None
+                    results[node['task_id']] = res
+                    if conflict:
+                        wave_conflicts[node['task_id']] = conflict
+                    elif payload is not None:
+                        # H-7: hold the staged patch until the whole wave is
+                        # confirmed successful; only then apply it.
+                        staged_payloads[pos] = (node, payload)
+                    else:
+                        already_synced.add(node['task_id'])
         for node in wave:
             res = dict(results.get(node['task_id']) or {})
             res.setdefault('task_id', node['task_id'])
@@ -5028,22 +5428,34 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
                                          'status': 'skipped_upstream_failure',
                                          'wave': rem_idx})
             break
+        # H-7: the wave succeeded — apply the staged payloads in order now.
+        for pos, node in enumerate(parallel_nodes):
+            entry = staged_payloads.get(pos)
+            if entry is None:
+                continue
+            apply_conflict = _apply_staged_plan_artifacts(entry[1], plan['directory'])
+            if apply_conflict:
+                wave_conflicts[node['task_id']] = apply_conflict
+            else:
+                already_synced.add(node['task_id'])
         for node in wave:
             res = results.get(node['task_id']) or {}
-            conflict = _sync_plan_artifacts(node['task_id'], res,
-                                            plan['directory'],
-                                            node_files=node.get('files', ()))
+            conflict = wave_conflicts.get(node['task_id'])
+            if conflict is None and node['task_id'] not in already_synced:
+                conflict = _sync_plan_artifacts(node['task_id'], res,
+                                                plan['directory'],
+                                                node_files=node.get('files', ()))
             if conflict:
-                    status = 'blocked'
-                    reason = conflict
-                    failed_node = node['task_id']
-                    for rem_idx, rem_wave in enumerate(plan['waves'][wave_idx + 1:],
-                                                       wave_idx + 1):
-                        for n in rem_wave:
-                            node_results.append({'task_id': n['task_id'],
-                                                 'status': 'skipped_upstream_failure',
-                                                 'wave': rem_idx})
-                    break
+                status = 'blocked'
+                reason = conflict
+                failed_node = node['task_id']
+                for rem_idx, rem_wave in enumerate(plan['waves'][wave_idx + 1:],
+                                                   wave_idx + 1):
+                    for n in rem_wave:
+                        node_results.append({'task_id': n['task_id'],
+                                             'status': 'skipped_upstream_failure',
+                                             'wave': rem_idx})
+                break
         if status == 'blocked':
             break
 

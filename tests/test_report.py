@@ -943,5 +943,78 @@ class RollingSloHealthTest(unittest.TestCase):
         self.assertEqual(payload["slo_health"]["status"], "healthy")
 
 
+class SearchRunTranscriptTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.messages = [
+            {"role": "user", "content": "hello world, please start"},
+            {"role": "assistant", "content": "reading the config file now"},
+            {
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {"name": "edit", "arguments": json.dumps({"path": "report.py", "query": "quantum flux capacitor"})},
+                }],
+            },
+            {"role": "tool", "content": "applied edit to report.py"},
+            {"role": "assistant", "content": "the quantum flux capacitor is calibrated"},
+            {"role": "assistant", "content": "quantum flux capacitor verification complete, all green"},
+            {"role": "user", "content": "thanks, run the tests"},
+        ]
+
+    def test_top_k_direct_hits_preserved_with_neighbor_expansion(self) -> None:
+        # 3 messages mention "quantum flux capacitor"; top_k=2 must keep
+        # exactly 2 direct hits even though neighbors expand the result set.
+        results = report.search_run_transcript(
+            self.messages, "quantum flux capacitor", top_k=2, neighbor_window=1)
+        direct = [m for m in results if m["is_direct_hit"]]
+        self.assertEqual(len(direct), 2)
+        # The later, higher-scoring turn (index 5) must be among the hits.
+        self.assertEqual({m["turn_index"] for m in direct}, {5, 4})
+
+    def test_overlapping_neighbor_windows_produce_no_duplicates(self) -> None:
+        # Direct hits at indices 4 and 6 with neighbor_window=1: index 5 is
+        # a neighbor of both and must appear exactly once.
+        results = report.search_run_transcript(
+            self.messages, "quantum flux capacitor", top_k=5, neighbor_window=1)
+        # All indices are direct hits or neighbors here; check uniqueness
+        # via a distinct query hitting indices 2 and 4.
+        results2 = report.search_run_transcript(
+            self.messages, "report.py", top_k=5, neighbor_window=1)
+        turn_indices = [m["turn_index"] for m in results2]
+        self.assertEqual(len(turn_indices), len(set(turn_indices)))
+
+    def test_is_direct_hit_flag_marks_hits_and_neighbors(self) -> None:
+        results = report.search_run_transcript(
+            self.messages, "report.py", top_k=2, neighbor_window=1)
+        by_index = {m["turn_index"]: m for m in results}
+        # index 2 (tool_calls mention report.py) and index 3 (tool output) hit.
+        self.assertTrue(by_index[2]["is_direct_hit"])
+        self.assertTrue(by_index[3]["is_direct_hit"])
+        # indices 1 and 4 are only neighbors.
+        self.assertFalse(by_index[1]["is_direct_hit"])
+        self.assertFalse(by_index[4]["is_direct_hit"])
+
+    def test_output_strictly_chronological_despite_score_order(self) -> None:
+        results = report.search_run_transcript(
+            self.messages, "quantum flux capacitor", top_k=3, neighbor_window=1)
+        turn_indices = [m["turn_index"] for m in results]
+        self.assertEqual(turn_indices, sorted(turn_indices))
+        # A later turn has a higher score (more occurrences) but must not
+        # jump ahead of earlier hits.
+        self.assertIn(4, turn_indices)
+        self.assertIn(5, turn_indices)
+        self.assertLess(turn_indices.index(4), turn_indices.index(5))
+
+    def test_explicit_turn_index_and_empty_query(self) -> None:
+        msgs = [{"role": "user", "content": "alpha alpha beta", "turn_index": 7}]
+        results = report.search_run_transcript(msgs, "", top_k=3)
+        self.assertEqual(results, [])
+        results = report.search_run_transcript(msgs, "beta", top_k=3, neighbor_window=0)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["turn_index"], 7)
+        self.assertTrue(results[0]["is_direct_hit"])
+
+
 if __name__ == "__main__":
     unittest.main()

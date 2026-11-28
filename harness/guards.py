@@ -29,7 +29,8 @@ import keyword
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +79,9 @@ FORBIDDEN_EGRESS_KEYS: frozenset[str] = frozenset(
         "private_key",
         "access_token",
         "connection_string",
+        "phi_rows",
+        "patient_records",
+        "mrn_list",
     }
 )
 
@@ -129,7 +133,21 @@ _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"-----BEGIN(?: [A-Z0-9]+){0,3} PRIVATE KEY-----(?:\\n|\r?\n)[A-Za-z0-9+/=]{32,}"
         ),
     ),
+    ("CANARY_PHI marker", re.compile(r"CANARY_PHI_[A-Z0-9_]+")),
+    ("SYNTH_SSN canary", re.compile(r"SYNTH_SSN_[0-9-]+")),
 )
+
+#: Strict, high-precision US SSN pattern. Excludes invalid area codes
+#: (000, 666, 900-999) so random numeric identifiers rarely match.
+_SSN_PATTERN: re.Pattern[str] = re.compile(r"\b(?!000|666|9\d\d)\d{3}-\d{2}-\d{4}\b")
+
+#: PHI context keywords that arm the strict SSN pattern in free text.
+_PHI_CONTEXT_RE: re.Pattern[str] = re.compile(
+    r"\b(ssn|social_security|social security|patient|mrn|dob|phi)\b", re.IGNORECASE
+)
+
+#: Forbidden egress keys whose subtree is always treated as PHI-bearing.
+_PHI_KEY_NAMES: frozenset[str] = frozenset({"phi_rows", "patient_records", "mrn_list"})
 
 #: SQL tool names subject to read-only enforcement.
 _SQL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -1761,10 +1779,186 @@ def _strip_sql_comments_and_strings(text: str) -> str:
     return "".join(chars)
 
 
+_SQL_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
+
+#: Tokens that must never be mistaken for a table alias.
+_SQL_ALIAS_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "where",
+        "on",
+        "join",
+        "group",
+        "order",
+        "having",
+        "limit",
+        "set",
+        "left",
+        "right",
+        "inner",
+        "full",
+        "cross",
+        "union",
+        "except",
+        "intersect",
+        "using",
+        "offset",
+        "window",
+        "returning",
+    }
+)
+
+#: Clause keywords whose following identifier is a table reference.
+_SQL_TABLE_INTRODUCERS: frozenset[str] = frozenset({"from", "join"})
+
+
+def _sql_tokenize(sql: str) -> list[tuple[str, str]]:
+    """Tokenize SQL into (``str``|``tok``, text) pairs, dropping comments only."""
+    tokens: list[tuple[str, str]] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        char = sql[i]
+        if char.isspace():
+            i += 1
+            continue
+        if sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        if sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if char == "'":
+            j = i + 1
+            while j < n:
+                if sql[j] == "'":
+                    if j + 1 < n and sql[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            tokens.append(("str", sql[i:j]))
+            i = j
+            continue
+        if char.isalpha() or char == "_":
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            tokens.append(("tok", sql[i:j].lower()))
+            i = j
+            continue
+        if char.isdigit():
+            j = i + 1
+            while j < n and (sql[j].isalnum() or sql[j] in "._"):
+                j += 1
+            tokens.append(("tok", sql[i:j].lower()))
+            i = j
+            continue
+        tokens.append(("tok", char))
+        i += 1
+    return tokens
+
+
+def _sql_dotted_name(tokens: list[tuple[str, str]], i: int) -> tuple[str, int]:
+    """Return a dotted table name starting at ``i`` plus the next token index."""
+    if i >= len(tokens) or tokens[i][0] != "tok" or not _SQL_IDENT_RE.match(tokens[i][1]):
+        return "", i
+    parts = [tokens[i][1]]
+    j = i + 1
+    while (
+        j + 1 < len(tokens)
+        and tokens[j] == ("tok", ".")
+        and tokens[j + 1][0] == "tok"
+        and _SQL_IDENT_RE.match(tokens[j + 1][1])
+    ):
+        parts.append(tokens[j + 1][1])
+        j += 2
+    return ".".join(parts), j
+
+
+def sql_equivalence_key(sql: str) -> str:
+    """Return a canonical SQL key ignoring case, whitespace, comments, and simple aliases.
+
+    Single-quoted string literals keep their exact content, so ``'Completed'``
+    and ``'completed'`` stay distinct. Aliases declared by ``FROM/JOIN <table>
+    [AS] <alias>`` collapse to the table name only when the table occurs once in
+    the query, so self-joins keep their aliases.
+    """
+    tokens = _sql_tokenize(sql)
+    while tokens and tokens[-1] == ("tok", ";"):
+        tokens.pop()
+
+    table_occurrences: list[tuple[int, str, int]] = []
+    for index, token in enumerate(tokens):
+        if token[0] == "tok" and token[1] in _SQL_TABLE_INTRODUCERS:
+            name, after = _sql_dotted_name(tokens, index + 1)
+            if name:
+                table_occurrences.append((index, name, after))
+    counts: dict[str, int] = {}
+    for _, name, _ in table_occurrences:
+        counts[name] = counts.get(name, 0) + 1
+
+    alias_map: dict[str, str] = {}
+    drop: set[int] = set()
+    for index, name, after in table_occurrences:
+        if counts[name] != 1:
+            continue
+        j = after
+        if j < len(tokens) and tokens[j] == ("tok", "as"):
+            j += 1
+        if j >= len(tokens) or tokens[j][0] != "tok":
+            continue
+        alias = tokens[j][1]
+        if not _SQL_IDENT_RE.match(alias) or alias in _SQL_ALIAS_STOP_WORDS:
+            continue
+        alias_map[alias] = name.split(".")[-1]
+        drop.update(range(after, j + 1))
+
+    rendered: list[str] = []
+    for index, (kind, text) in enumerate(tokens):
+        if index in drop:
+            continue
+        if kind == "tok" and text in alias_map and index + 1 < len(tokens) and tokens[index + 1] == ("tok", "."):
+            rendered.append(alias_map[text])
+            continue
+        rendered.append(text)
+    return " ".join(rendered)
+
+
 #: Serialized size (bytes) above which the proxy runs pre-compaction passes.
 EGRESS_COMPACT_TRIGGER_BYTES = 262_144
 #: Hard cap on the serialized egress payload accepted by the guard.
 MAX_EGRESS_PAYLOAD_BYTES = 786_432
+
+
+def _iter_scannable_texts(value: Any, phi_key: bool = False):
+    """Yield ``(text, phi_key)`` pairs from a message's nested structure.
+
+    JSON-string ``arguments`` payloads (e.g. from ``tool_calls``) are parsed so
+    the canary/PII scan sees inside them. ``phi_key`` is True when the value
+    hangs under a forbidden PHI egress key, which arms the strict SSN check.
+    """
+    if isinstance(value, str):
+        yield value, phi_key
+        return
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            child_phi = phi_key or str(key).lower() in _PHI_KEY_NAMES
+            if key == "arguments" and isinstance(item, str):
+                try:
+                    parsed = json.loads(item)
+                except (ValueError, TypeError):
+                    parsed = None
+                if isinstance(parsed, (Mapping, list)):
+                    yield from _iter_scannable_texts(parsed, child_phi)
+                    continue
+            yield from _iter_scannable_texts(item, child_phi)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_scannable_texts(item, phi_key)
 
 
 def check_egress_payload(
@@ -1775,12 +1969,22 @@ def check_egress_payload(
 ) -> list[str]:
     """Validate an outbound LLM request payload before it leaves the local proxy.
 
-    Checks for forbidden egress keys anywhere in the JSON structure (except
-    standard OpenAI/OpenRouter top-level envelope keys), leaked credential
-    patterns in message text content, disallowed model names, and oversized
-    serialized payloads. Returns human-readable violation strings.
+    Accepts a parsed JSON object (or a raw JSON string/bytes body). Checks for
+    forbidden egress keys anywhere in the JSON structure (except standard
+    OpenAI/OpenRouter top-level envelope keys), leaked credential and synthetic
+    PII/PHI canary patterns in message text content (including nested
+    ``tool_calls`` arguments), disallowed model names, and oversized serialized
+    payloads. Returns human-readable violation strings.
+
+    Fail-closed: a raw body that is not parseable JSON yields a blocking
+    violation rather than being allowed through.
     """
     violations: list[str] = []
+    if isinstance(payload, (str, bytes, bytearray)):
+        try:
+            payload = json.loads(payload)
+        except (ValueError, UnicodeDecodeError):
+            return ["egress payload is not valid JSON (fail-closed)"]
     if not isinstance(payload, Mapping):
         return ["egress payload must be a JSON object"]
 
@@ -1804,13 +2008,19 @@ def check_egress_payload(
         for idx, msg in enumerate(messages):
             if not isinstance(msg, Mapping):
                 continue
-            text = _message_text(msg)
-            if not text:
-                continue
-            for label, pattern in _CREDENTIAL_PATTERNS:
-                if pattern.search(text):
+            for text, phi_key in _iter_scannable_texts(msg):
+                if not text:
+                    continue
+                for label, pattern in _CREDENTIAL_PATTERNS:
+                    if pattern.search(text):
+                        violations.append(
+                            f"leaked credential pattern ({label}) in messages[{idx}]"
+                        )
+                if _SSN_PATTERN.search(text) and (
+                    phi_key or _PHI_CONTEXT_RE.search(text)
+                ):
                     violations.append(
-                        f"leaked credential pattern ({label}) in messages[{idx}]"
+                        f"leaked PHI canary (SSN) in messages[{idx}]"
                     )
 
     if allowed_models is not None:
@@ -1866,13 +2076,165 @@ def _inspect_message_text(message: Mapping[str, Any]) -> str:
     return ""
 
 
+#: Term-family prefixes used by the cross-family join detector.
+_TERM_FAMILY_PREFIXES: tuple[str, ...] = (
+    "legacy_", "old_", "v1_", "v2_", "stg_", "tmp_", "bak_"
+)
+
+_AGG_FANOUT_RE = re.compile(r"\b(?:SUM|AVG|COUNT)\s*\(", re.IGNORECASE)
+_COUNT_DISTINCT_RE = re.compile(r"\bCOUNT\s*\(\s*DISTINCT\b", re.IGNORECASE)
+_SQL_JOIN_RE = re.compile(
+    r"\bJOIN\s+([A-Za-z_][\w.]*)\s*(?:AS\s+)?([A-Za-z_]\w*)?\s+ON\b",
+    re.IGNORECASE,
+)
+_SQL_JOIN_STOP_RE = re.compile(
+    r"\b(?:JOIN|LEFT|RIGHT|FULL|INNER|CROSS|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|WHERE)\b",
+    re.IGNORECASE,
+)
+_SQL_GROUP_BY_RE = re.compile(r"\bGROUP\s+BY\b(.*)$", re.IGNORECASE | re.DOTALL)
+
+
+def _term_family_stem(name: str) -> str:
+    """Strip a known term-family prefix from a table name."""
+    for prefix in _TERM_FAMILY_PREFIXES:
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
+
+
+def find_near_copy_siblings(
+    tables: Sequence[str], known_tables: Collection[str]
+) -> dict[str, tuple[str, ...]]:
+    """Map each table to known tables sharing its base stem in other prefix families."""
+    stem_map: dict[str, set[str]] = {}
+    for t in known_tables:
+        name = str(t).strip().lower().rsplit(".", 1)[-1]
+        if not name:
+            continue
+        stem_map.setdefault(_term_family_stem(name), set()).add(name)
+    result: dict[str, tuple[str, ...]] = {}
+    for t in tables:
+        name = str(t).strip().lower().rsplit(".", 1)[-1]
+        if not name:
+            continue
+        siblings = sorted(stem_map.get(_term_family_stem(name), set()) - {name})
+        if siblings:
+            result[name] = tuple(siblings)
+    return result
+
+
+def detect_term_family_cross_join(
+    tables: Sequence[str], known_tables: Collection[str]
+) -> str | None:
+    """Return a diagnostic string when one query reads tables from 2+ different
+    prefix families present in ``known_tables`` (e.g. ``legacy_orders`` JOIN
+    ``v2_payments``). Includes ``near_copy_siblings`` hints when known tables
+    share the same base stem across families."""
+    families: dict[str, set[str]] = {}
+    for t in known_tables:
+        name = str(t).strip().lower().rsplit(".", 1)[-1]
+        if not name:
+            continue
+        for prefix in _TERM_FAMILY_PREFIXES:
+            if name.startswith(prefix):
+                families.setdefault(prefix, set()).add(name)
+                break
+    if len(families) < 2:
+        return None
+    seen: dict[str, set[str]] = {}
+    for t in tables:
+        name = str(t).strip().lower().rsplit(".", 1)[-1]
+        if not name:
+            continue
+        for prefix in _TERM_FAMILY_PREFIXES:
+            if name.startswith(prefix) and prefix in families:
+                seen.setdefault(prefix, set()).add(name)
+                break
+    if len(seen) < 2:
+        return None
+    parts = [
+        f"{prefix}: {', '.join(sorted(names))}"
+        for prefix, names in sorted(seen.items())
+    ]
+    msg = (
+        "query reads tables from multiple prefix families in one statement ("
+        + "; ".join(parts)
+        + "); query only one canonical family"
+    )
+    siblings = find_near_copy_siblings(tables, known_tables)
+    if siblings:
+        hints = "; ".join(
+            f"{table} -> near copies: {', '.join(sib)}"
+            for table, sib in sorted(siblings.items())
+        )
+        msg += f" [near_copy_siblings: {hints}]"
+    return msg
+
+
+def detect_sql_join_fanout(
+    sql: str,
+    unique_keys: Mapping[str, Collection[str]] | None = None,
+) -> str | None:
+    """Detect a potential 1-to-Many join fanout under SUM/AVG/COUNT aggregates.
+
+    Blocks when the query aggregates (``COUNT(DISTINCT ...)`` exempt), joins a
+    table whose ON-join key is not declared in ``unique_keys[table]``, and the
+    outer GROUP BY does not include that table's join key.
+    """
+    masked = _strip_sql_comments_and_strings(sql)
+    agg_masked = _COUNT_DISTINCT_RE.sub(" ", masked)
+    if not _AGG_FANOUT_RE.search(agg_masked):
+        return None
+    group_by = ""
+    gb = _SQL_GROUP_BY_RE.search(masked)
+    if gb:
+        group_by = gb.group(1)
+    for match in _SQL_JOIN_RE.finditer(masked):
+        table_b = (match.group(1) or "").strip().lower().rsplit(".", 1)[-1]
+        alias_b = match.group(2) or table_b
+        cond = masked[match.end():]
+        nxt = _SQL_JOIN_STOP_RE.search(cond)
+        cond = cond[: nxt.start()] if nxt else cond
+        keys = {
+            m.group(1).lower()
+            for m in re.finditer(rf"\b{re.escape(alias_b)}\.(\w+)", cond, re.IGNORECASE)
+        }
+        if not keys:
+            continue
+        uk_map = unique_keys or {}
+        unique = {str(k).lower() for k in uk_map.get(table_b, ())}
+        key_declared = bool(keys & unique) if unique else True
+        group_ok = any(
+            re.search(rf"\b{re.escape(k)}\b", group_by, re.IGNORECASE) for k in keys
+        )
+        if key_declared or group_ok:
+            continue
+        return (
+            f"potential 1-to-Many join fanout: '{table_b}' is joined on "
+            f"{sorted(keys)}, which is not declared unique for '{table_b}' "
+            "and the outer GROUP BY does not group by that key, so "
+            "SUM/AVG/COUNT may double-count rows. Use COUNT(DISTINCT ...) "
+            "or aggregate the many-side before joining."
+        )
+    return None
+
+
 def check_readonly_sql_tool_calls(
     messages: Iterable[Mapping[str, Any]] | None,
     *,
     known_tables: Iterable[str] | None = None,
     require_prior_inspect: bool = False,
+    unique_keys: Mapping[str, Collection[str]] | None = None,
+    previously_rejected_sql_hashes: set[str] | None = None,
 ) -> list[str]:
-    """Inspect assistant SQL tool calls for mutating/side-effect SQL, unknown tables, and uninspected tables."""
+    """Inspect assistant SQL tool calls for mutating/side-effect SQL, unknown tables, and uninspected tables.
+
+    Also enforces the 1-to-Many join fanout detector with one-shot rejection:
+    the first occurrence of a fanout-suspect query is blocked and its canonical
+    hash recorded in ``previously_rejected_sql_hashes`` (when provided); an
+    identical re-submission is allowed through. Cross-family term joins are
+    blocked deterministically on every occurrence.
+    """
     known_map: dict[str, str] | None = None
     known_candidates: list[str] = []
     if known_tables is not None:
@@ -1963,9 +2325,28 @@ def check_readonly_sql_tool_calls(
             for syntax_err in check_sql_syntax(sql, filename=tool_name):
                 violations.append(f"invalid SQL syntax in {tool_name}: {syntax_err}")
 
+            fanout = detect_sql_join_fanout(sql, unique_keys)
+            if fanout:
+                canonical = sql_equivalence_key(sql)
+                digest = hashlib.sha256(canonical.encode()).hexdigest()
+                if (
+                    previously_rejected_sql_hashes is None
+                    or digest not in previously_rejected_sql_hashes
+                ):
+                    violations.append(f"SQL join fanout in {tool_name}: {fanout}")
+                    if previously_rejected_sql_hashes is not None:
+                        previously_rejected_sql_hashes.add(digest)
+
             if known_map is not None or require_prior_inspect:
                 table_refs = _extract_sql_table_refs(masked)
                 if known_map is not None:
+                    term_err = detect_term_family_cross_join(
+                        table_refs, known_map.keys()
+                    )
+                    if term_err:
+                        violations.append(
+                            f"term-family cross join in {tool_name}: {term_err}"
+                        )
                     for ref in table_refs:
                         ref_low = ref.lower()
                         stem_low = ref_low.rsplit(".", 1)[-1]
@@ -2041,6 +2422,19 @@ def _extract_tool_error_prefix(content: str) -> str:
     return first_line[:80]
 
 
+def _sql_equivalence_arguments(function_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Replace SQL argument values with their equivalence key for dedup comparison."""
+    keys_to_norm = ("sql", "query") if function_name in _SQL_TOOL_NAMES else ("sql",)
+    if not any(isinstance(arguments.get(key), str) for key in keys_to_norm):
+        return arguments
+    normalized = dict(arguments)
+    for key in keys_to_norm:
+        value = normalized.get(key)
+        if isinstance(value, str):
+            normalized[key] = sql_equivalence_key(value)
+    return normalized
+
+
 def detect_duplicate_tool_calls(messages: Iterable[Mapping[str, Any]] | None) -> list[str]:
     """H-5: detect identical repeated tool calls or semantic SQL/tool oscillation.
 
@@ -2078,12 +2472,18 @@ def detect_duplicate_tool_calls(messages: Iterable[Mapping[str, Any]] | None) ->
             function_name = function.get("name") or tool_call.get("name") or ""
             raw_arguments = function.get("arguments", "")
             if isinstance(raw_arguments, (dict, list)):
-                canonical_arguments = json.dumps(raw_arguments, sort_keys=True)
+                parsed_arguments: Any = raw_arguments
             else:
                 try:
-                    canonical_arguments = json.dumps(json.loads(raw_arguments), sort_keys=True)
+                    parsed_arguments = json.loads(raw_arguments)
                 except (TypeError, ValueError):
-                    canonical_arguments = str(raw_arguments).strip()
+                    parsed_arguments = None
+            if isinstance(parsed_arguments, dict):
+                parsed_arguments = _sql_equivalence_arguments(function_name, parsed_arguments)
+            if parsed_arguments is not None:
+                canonical_arguments = json.dumps(parsed_arguments, sort_keys=True)
+            else:
+                canonical_arguments = str(raw_arguments).strip()
             turn.append((function_name, canonical_arguments))
         if turn:
             turns.append(turn)

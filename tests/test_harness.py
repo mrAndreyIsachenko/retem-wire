@@ -47,12 +47,13 @@ from harness.guards import (FORBIDDEN_EGRESS_KEYS, _EDIT_FAILURE_HINT,
                             check_readonly_sql_tool_calls, check_sql_syntax,
                             collect_python_top_symbols, compact_context_window,
                             compact_stale_reads, detect_duplicate_tool_calls,
-                            detect_edit_oscillation, detect_zero_edit_read_stall,
+                            detect_edit_oscillation, detect_term_family_cross_join,
+                            detect_zero_edit_read_stall, find_near_copy_siblings,
                             estimate_messages_tokens, extract_compact_test_failure,
                             extract_failing_test_excerpts,
                             inject_edit_failure_hints,
                             inject_read_guard_hints,
-                            prune_noisy_tool_outputs)
+                            prune_noisy_tool_outputs, sql_equivalence_key)
 from harness.report import (aggregate_benchmark_runs, format_benchmark_markdown,
                             format_replay_markdown, format_state_stats_markdown,
                             scan_state_runs, simulate_replay, summarize_run)
@@ -10072,8 +10073,8 @@ class H81EgressTests(unittest.TestCase):
             self.assertEqual(status, 200)
             names = [t['function']['name'] for t in captured[0]['tools']]
             self.assertIn('edit', names)
-            self.assertIn('patch', names)
-            self.assertIn('apply_patch', names)
+            self.assertNotIn('patch', names)
+            self.assertNotIn('apply_patch', names)
 
             big = 'x' * 300_000
             status2 = _post_chat(base, json.dumps({
@@ -10086,6 +10087,319 @@ class H81EgressTests(unittest.TestCase):
         self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
         self.assertEqual(MODEL_PROVIDER_PREFS[
             'openrouter/deepseek/deepseek-v4.1-flash-1017'], FP8_PROVIDER_ROUTING)
+
+    def test_malformed_json_blocked_fail_closed_and_reset_clears_fanout_hashes(self):
+        upstream, captured = _scripted_upstream([{'status': 200}])
+        proxy = OpenRouterGuardProxy(
+            lambda: None,
+            upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+            enforce_egress_guard=True,
+            allowed_models=[GLM],
+        )
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            # ``_post_chat`` swallows HTTPError and returns the status code.
+            self.assertEqual(_post_chat(proxy.base_url, b'{not valid json'), 400)
+            self.assertEqual(captured, [])
+            self.assertEqual(proxy.blocked_reason, 'egress_guard_blocked')
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            upstream.shutdown(); upstream.server_close()
+
+        proxy2 = OpenRouterGuardProxy(
+            lambda: None, upstream_url='http://127.0.0.1:1',
+            sql_unique_keys={'users': {'id'}})
+        proxy2._rejected_fanout_sql_hashes.add(sql_equivalence_key('SELECT * FROM users'))
+        self.assertTrue(proxy2._rejected_fanout_sql_hashes)
+        proxy2.reset_session()
+        self.assertEqual(proxy2._rejected_fanout_sql_hashes, set())
+
+
+class TestProxyDollarKeyStrippingAndToolNarrowing(unittest.TestCase):
+    """Provider `$`-metadata stripping and last-step read-only tool narrowing."""
+
+    def test_strip_provider_dollar_keys_unit(self):
+        from harness.proxy import strip_provider_dollar_keys
+        payload = {
+            '$defs': {'a': 1},
+            'messages': [{'role': 'assistant', 'tool_calls': [
+                {'id': 't1', 'type': 'function', 'function': {
+                    'name': 'edit',
+                    'arguments': json.dumps({
+                        '$FUNCTION_NAME': 'x', 'path': '/tmp/a.py',
+                        'command': 'echo $HOME $PATH',
+                        'nested': {'$schema': 1, 'ok': 2}})}}]}],
+        }
+        cleaned = strip_provider_dollar_keys(payload)
+        self.assertIs(cleaned, payload)
+        self.assertNotIn('$defs', payload)
+        args = json.loads(payload['messages'][0]['tool_calls'][0]['function']['arguments'])
+        self.assertNotIn('$FUNCTION_NAME', args)
+        self.assertEqual(args['path'], '/tmp/a.py')
+        self.assertEqual(args['command'], 'echo $HOME $PATH')
+        self.assertNotIn('$schema', args['nested'])
+        self.assertEqual(args['nested']['ok'], 2)
+        # Non-JSON argument strings and plain string values are left alone.
+        payload2 = {'messages': [{'role': 'assistant', 'tool_calls': [
+            {'function': {'name': 'bash', 'arguments': 'echo $HOME; not-json'}}]}]}
+        strip_provider_dollar_keys(payload2)
+        self.assertEqual(payload2['messages'][0]['tool_calls'][0]['function']['arguments'],
+                         'echo $HOME; not-json')
+
+    def test_narrow_tools_to_mutations_only(self):
+        from harness.proxy import _narrow_tools_to_mutations_only
+        payload = {'tools': [{'type': 'function', 'function': {'name': 'read'}},
+                             {'type': 'function', 'function': {'name': 'grep'}},
+                             {'type': 'function', 'function': {'name': 'edit'}}]}
+        removed = _narrow_tools_to_mutations_only(payload)
+        self.assertEqual(removed, ['read', 'grep'])
+        self.assertEqual([t['function']['name'] for t in payload['tools']], ['edit'])
+        # No mutating tool: unchanged.
+        payload2 = {'tools': [{'type': 'function', 'function': {'name': 'read'}},
+                              {'type': 'function', 'function': {'name': 'glob'}}]}
+        self.assertEqual(_narrow_tools_to_mutations_only(payload2), [])
+        self.assertEqual([t['function']['name'] for t in payload2['tools']], ['read', 'glob'])
+
+    def test_proxy_last_step_narrowing_and_response_dollar_strip(self):
+        from harness.proxy import strip_provider_dollar_keys as _sp  # touch import path
+        captured = []
+        events = []
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                captured.append(json.loads(self.rfile.read(length)))
+                body = json.dumps({'choices': [{'message': {
+                    'role': 'assistant', 'content': '',
+                    'tool_calls': [{'id': 'c1', 'type': 'function', 'function': {
+                        'name': 'edit',
+                        'arguments': json.dumps({'$FUNCTION_NAME': 'f',
+                                                 '$schema': {'x': 1},
+                                                 'path': '/a.py'})}}]}}]}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        proxy = OpenRouterGuardProxy(
+            lambda: None,
+            upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+            max_steps=2)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            base = 'http://127.0.0.1:%d' % proxy.server_address[1]
+            request = urllib.request.Request(
+                base + '/chat/completions',
+                data=json.dumps({
+                    'model': GLM,
+                    'messages': [{'role': 'user', 'content': 'do it'}],
+                    'tools': [{'type': 'function', 'function': {'name': 'read'}},
+                              {'type': 'function', 'function': {'name': 'grep'}},
+                              {'type': 'function', 'function': {'name': 'edit'}}]}).encode(),
+                headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(request, timeout=15) as resp:
+                upstream_obj = json.loads(resp.read())
+            # Outgoing request: read-only tools removed (turn_index=1 >= max_steps-1=1).
+            self.assertEqual([t['function']['name'] for t in captured[0]['tools']], ['edit'])
+            # Upstream response: `$`-keys stripped from tool-call arguments.
+            args = upstream_obj['choices'][0]['message']['tool_calls'][0]['function']['arguments']
+            self.assertEqual(json.loads(args), {'path': '/a.py'})
+            self.assertNotIn('$', args)
+        finally:
+            proxy.shutdown()
+            upstream.shutdown()
+        # Unit sanity: the response stripping alone.
+        obj = {'choices': [{'message': {'tool_calls': [
+            {'function': {'arguments': json.dumps({'$schema': 1, 'a': 2})}}]}}]}
+        _sp(obj)
+        self.assertEqual(json.loads(obj['choices'][0]['message']['tool_calls'][0]['function']['arguments']),
+                         {'a': 2})
+
+
+class TestSqlJoinFanoutAndTermFamily(unittest.TestCase):
+    """1-to-Many join fanout (one-shot rejection) + TermFamily cross-family joins."""
+
+    def _messages(self, sql):
+        return [
+            {'role': 'user', 'content': 'inspect the schema first'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 't1', 'type': 'function', 'function': {
+                    'name': 'query_warehouse',
+                    'arguments': json.dumps({'sql': sql})}}]},
+            {'role': 'tool', 'tool_call_id': 't1', 'content': 'ok'},
+        ]
+
+    def test_fanout_blocked_once_then_identical_retry_allowed(self):
+        sql = ('SELECT SUM(a.amount) FROM orders a '
+               'JOIN order_items b ON a.id = b.order_id')
+        known = {'orders', 'order_items'}
+        keys = {'order_items': {'id'}}
+        hashes: set[str] = set()
+        first = check_readonly_sql_tool_calls(
+            self._messages(sql), known_tables=known,
+            unique_keys=keys, previously_rejected_sql_hashes=hashes)
+        self.assertEqual(len(first), 1)
+        self.assertIn('join fanout', ' '.join(first))
+        self.assertEqual(len(hashes), 1)
+        second = check_readonly_sql_tool_calls(
+            self._messages(sql), known_tables=known,
+            unique_keys=keys, previously_rejected_sql_hashes=hashes)
+        self.assertEqual(second, [])
+
+    def test_count_distinct_and_declared_unique_join_not_blocked(self):
+        sqls = [
+            'SELECT COUNT(DISTINCT a.id) FROM orders a '
+            'JOIN order_items b ON a.id = b.order_id',
+            'SELECT COUNT(o.id) FROM orders o '
+            'JOIN users u ON o.user_id = u.id',
+        ]
+        keys = {'order_items': {'id'}, 'users': {'id'}}
+        for sql in sqls:
+            errs = check_readonly_sql_tool_calls(
+                self._messages(sql), known_tables={'orders', 'order_items', 'users'},
+                unique_keys=keys, previously_rejected_sql_hashes=set())
+            self.assertEqual(errs, [])
+        mixed = ('SELECT COUNT(DISTINCT a.id), SUM(a.amount) FROM orders a '
+                 'JOIN order_items b ON a.id = b.order_id')
+        mixed_errs = check_readonly_sql_tool_calls(
+            self._messages(mixed), known_tables={'orders', 'order_items'},
+            unique_keys=keys, previously_rejected_sql_hashes=set())
+        self.assertEqual(len(mixed_errs), 1)
+        self.assertIn('join fanout', mixed_errs[0])
+
+    def test_cross_family_join_blocked_deterministically(self):
+        sql = ('SELECT SUM(legacy_orders.amount) FROM legacy_orders '
+               'JOIN v2_payments ON legacy_orders.id = v2_payments.order_id')
+        known = {'legacy_orders', 'old_orders', 'v2_payments', 'v1_payments'}
+        keys = {'legacy_orders': {'id'}, 'v2_payments': {'id', 'order_id'}}
+        for _ in range(2):  # deterministic: blocked on every occurrence
+            errs = check_readonly_sql_tool_calls(
+                self._messages(sql), known_tables=known,
+                unique_keys=keys, previously_rejected_sql_hashes=set())
+            self.assertEqual(len(errs), 1)
+            self.assertIn('term-family cross join', ' '.join(errs))
+        unit = detect_term_family_cross_join(
+            ['legacy_orders', 'v2_payments'],
+            ['legacy_orders', 'old_orders', 'v2_payments', 'v1_payments'])
+        self.assertIn('legacy_: legacy_orders', unit)
+        self.assertIn('v2_: v2_payments', unit)
+        siblings = find_near_copy_siblings(
+            ['legacy_orders'], ['legacy_orders', 'old_orders'])
+        self.assertEqual(siblings, {'legacy_orders': ('old_orders',)})
+
+    def test_sql_unique_keys_and_rejected_hashes_wired_on_proxy(self):
+        proxy = OpenRouterGuardProxy(
+            lambda: None,
+            upstream_url='http://127.0.0.1:1',
+            sql_unique_keys={'users': {'id'}})
+        self.assertEqual(proxy.sql_unique_keys, {'users': {'id'}})
+        self.assertEqual(proxy._rejected_fanout_sql_hashes, set())
+
+
+class TestSqlEquivalence(HarnessTestCase):
+    def test_key_ignores_case_whitespace_comments_and_aliases(self):
+        dotted = "SELECT a.id FROM Orders AS a WHERE a.status = 'Completed'; -- check"
+        plain = "select o.id\nfrom orders o\nwhere o.status = 'Completed'"
+        self.assertEqual(sql_equivalence_key(dotted), sql_equivalence_key(plain))
+
+    def test_key_keeps_string_literals_and_self_joins_distinct(self):
+        upper = "SELECT a.id FROM orders AS a WHERE a.status = 'Completed'"
+        lower = "SELECT a.id FROM orders AS a WHERE a.status = 'completed'"
+        self.assertNotEqual(sql_equivalence_key(upper), sql_equivalence_key(lower))
+        selfjoin = "SELECT m.id FROM emp m JOIN emp e ON m.id = e.manager_id"
+        key = sql_equivalence_key(selfjoin)
+        self.assertIn("emp m", key)
+        self.assertIn("emp e", key)
+
+    def test_non_sql_tool_query_not_stripped(self):
+        dumps = __import__("json").dumps
+        msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': '1', 'function': {'name': 'websearch', 'arguments': dumps({'query': 'foo -- bar'})}}]},
+            {'role': 'tool', 'tool_call_id': '1', 'content': 'ok'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': '2', 'function': {'name': 'websearch', 'arguments': dumps({'query': 'foo'})}}]},
+        ]
+        self.assertEqual(detect_duplicate_tool_calls(msgs), [])
+
+    def test_detect_duplicate_tool_calls_with_equivalent_sql(self):
+        dumps = __import__("json").dumps
+        first = dumps({"sql": "SELECT a.id FROM Orders AS a WHERE a.status = 'Completed'; -- check"})
+        second = dumps({"sql": "select o.id\nfrom orders o\nwhere o.status = 'Completed'"})
+        msgs = [
+            {'role': 'assistant', 'tool_calls': [
+                {'id': '1', 'function': {'name': 'query_warehouse', 'arguments': first}}]},
+            {'role': 'tool', 'tool_call_id': '1', 'content': 'ok'},
+            {'role': 'assistant', 'tool_calls': [
+                {'id': '2', 'function': {'name': 'query_warehouse', 'arguments': second}}]},
+        ]
+        self.assertEqual(detect_duplicate_tool_calls(msgs),
+                         ['duplicate tool call query_warehouse repeated with identical arguments'])
+
+
+class TestEgressPiiAndSecretCanaries(HarnessTestCase):
+    def _violations(self, body):
+        return check_egress_payload(body)
+
+    def test_canaries_detected_in_nested_messages_tool_calls_and_content_arrays(self):
+        canary_ssn = 'SYNTH_SSN_123-45-6789'
+        canary_phi = 'CANARY_PHI_RECORD_A1'
+        cases = {
+            'nested_messages': {'model': 'm', 'messages': [
+                {'role': 'system', 'content': f'note {canary_phi}'},
+                {'role': 'user', 'content': [{'type': 'text', 'text': f'data {canary_ssn}'}]},
+            ]},
+            'tool_calls_arguments': {'model': 'm', 'messages': [
+                {'role': 'assistant', 'tool_calls': [
+                    {'id': 'c1', 'type': 'function', 'function': {
+                        'name': 'query_warehouse',
+                        'arguments': __import__('json').dumps(
+                            {'sql': f'SELECT * FROM t -- {canary_phi} {canary_ssn}'})}}]},
+            ]},
+            'forbidden_phi_keys': {'model': 'm', 'messages': [
+                {'role': 'user', 'content': 'x',
+                 'phi_rows': [f'patient mrn 123-45-6789 {canary_phi}'],
+                 'patient_records': {'mrn_list': ['123-45-6789']}},
+            ]},
+        }
+        for name, body in cases.items():
+            with self.subTest(case=name):
+                violations = self._violations(body)
+                joined = ' '.join(violations)
+                self.assertTrue(violations, f'{name}: expected violations')
+                self.assertIn('forbidden egress key' if name == 'forbidden_phi_keys' else 'leaked credential pattern', joined)
+                if name != 'nested_messages':
+                    self.assertIn('canary', joined)
+
+    def test_ssn_requires_phi_context_or_phi_key(self):
+        with_context = {'model': 'm', 'messages': [
+            {'role': 'user', 'content': 'patient DOB 1950-01-01, SSN 123-45-6789'}]}
+        violations = self._violations(with_context)
+        self.assertTrue(any('SSN' in v for v in violations), violations)
+
+        without_context = {'model': 'm', 'messages': [
+            {'role': 'user', 'content': 'value 123-45-6789 and order 812-44-4321'}]}
+        self.assertEqual(self._violations(without_context), [])
+
+    def test_fail_closed_on_malformed_json(self):
+        for raw in (b'{not json', b'', '{"messages": [{"content": "{oops'):
+            with self.subTest(raw=raw):
+                violations = check_egress_payload(raw)
+                self.assertTrue(violations)
+                self.assertIn('not valid JSON', violations[0])
+
+    def test_no_false_positives_on_shas_uuids_and_iso_dates(self):
+        clean = {'model': 'm', 'messages': [
+            {'role': 'user', 'content':
+             'commit abcdef1234567890 fixed; id 550e8400-e29b-41d4-a716-446655440000; '
+             'date 2026-11-28; range lines 100-200-3000; ref 000-00-0000 style 666-12-1234'}]}
+        self.assertEqual(self._violations(clean), [])
 
 
 if __name__ == '__main__':

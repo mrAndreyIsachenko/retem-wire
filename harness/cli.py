@@ -327,6 +327,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         enforce_readonly_sql=args.enforce_readonly_sql,
         max_context_tokens=args.max_context_tokens,
         sml_results_dir=args.sml_results_dir,
+        max_steps=getattr(args, 'max_steps', None),
     ) as proxy:
         proxy_ref[0] = proxy
         info = {"base_url": proxy.base_url, "upstream_url": args.upstream_url}

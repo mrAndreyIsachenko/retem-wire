@@ -1023,11 +1023,18 @@ class TestEnvAndPreflightTests(unittest.TestCase):
         sb_tmp = Path(sb_env['TMPDIR'])
         expected = f'-o cache_dir={sb_tmp / "pytest_cache"}'
 
-        env = build_test_env_overrides(
-            {'directory': str(self.repo),
-             'files': [],
-             'test_argv': ['python', '-m', 'pytest', '-q', str(self.repo / 'test_x.py')]},
-            run_dir=run_dir)
+        # The surrounding harness/CI may export PYTEST_ADDOPTS for its own
+        # sandbox cache dir; isolate that so this assertion is hermetic.
+        inherited = os.environ.pop('PYTEST_ADDOPTS', None)
+        try:
+            env = build_test_env_overrides(
+                {'directory': str(self.repo),
+                 'files': [],
+                 'test_argv': ['python', '-m', 'pytest', '-q', str(self.repo / 'test_x.py')]},
+                run_dir=run_dir)
+        finally:
+            if inherited is not None:
+                os.environ['PYTEST_ADDOPTS'] = inherited
         self.assertEqual(env.get('PYTEST_ADDOPTS'), expected)
 
         saved = os.environ.get('PYTEST_ADDOPTS')
@@ -1933,6 +1940,206 @@ class SeatbeltSandboxTests(unittest.TestCase):
         prompt = build_micro_repair_prompt(repair_task, rd, originals)
         self.assertIn('Allowed editable files (use exact absolute paths ONLY', prompt)
         self.assertIn(f1, prompt)
+
+
+class WorkspaceLessonAuditTests(unittest.TestCase):
+    def setUp(self):
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        self._json = _json
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        from pathlib import Path as _P
+        self.state = _P(self._td.name) / 'state'
+        self.state.mkdir(parents=True)
+        self.ws = _P(self._td.name) / 'ws'
+        self.ws.mkdir()
+        self.main_file = self.ws / 'src.py'
+        self.main_file.write_text('x = 1\n')
+
+    def _write_lessons(self, recs):
+        (self.state / 'lessons.jsonl').write_text(
+            ''.join(self._json.dumps(r) + '\n' for r in recs), encoding='utf-8')
+
+    def _lesson(self, **kw):
+        from harness.sandbox import resolve_project_identity
+        project_id, _ = resolve_project_identity(str(self.ws), ['src.py'])
+        rec = {'timestamp': '2026-01-01T00:00:00+00:00', 'task_id': 't',
+               'task_dir': str(self.ws), 'project_id': project_id, 'subprojects': [],
+               'files': ['src.py'], 'error_signature': 'sig', 'model': 'm'}
+        rec.update(kw)
+        return rec
+
+    def _read_lessons(self):
+        return [self._json.loads(l)
+                for l in (self.state / 'lessons.jsonl').read_text().splitlines() if l]
+
+    def test_supersede_on_new_fix_summary(self):
+        from harness import sandbox as sandbox_mod
+        from harness.sandbox import audit_workspace_lessons, record_repair_lesson
+        orig = sandbox_mod._extract_patch_fix_summary
+        sandbox_mod._extract_patch_fix_summary = lambda text, max_chars=1200: text
+        try:
+            first = record_repair_lesson(
+                self.state, {'task_id': 't', 'task_dir': str(self.ws), 'model': 'm'},
+                'E   ValueError: bad\n', [str(self.main_file)], 'Fix A')
+            self.assertTrue(first)
+            second = record_repair_lesson(
+                self.state, {'task_id': 't2', 'task_dir': str(self.ws), 'model': 'm'},
+                'E   ValueError: bad\n', [str(self.main_file)], 'Fix B')
+            self.assertTrue(second and second != first)
+            recs = self._read_lessons()
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0].get('superseded_by'), second)
+            self.assertEqual(recs[1].get('lesson_id'), second)
+            # Identical fix_summary is skipped (no third record).
+            third = record_repair_lesson(
+                self.state, {'task_id': 't3', 'task_dir': str(self.ws), 'model': 'm'},
+                'E   ValueError: bad\n', [str(self.main_file)], 'Fix B')
+            self.assertIsNone(third)
+            self.assertEqual(len(self._read_lessons()), 2)
+            audit = audit_workspace_lessons(self.state / 'lessons.jsonl', self.ws)
+            self.assertEqual(audit['counts']['superseded'], 1)
+            self.assertEqual(audit['counts']['supported'], 1)
+        finally:
+            sandbox_mod._extract_patch_fix_summary = orig
+
+    def test_audit_absent_apply_and_load_filtering(self):
+        from harness.sandbox import (audit_workspace_lessons,
+                                     load_workspace_lessons)
+        recs = [self._lesson(files=['gone.py'], error_signature='sig1'),
+                self._lesson(files=['src.py'], error_signature='sig2'),
+                self._lesson(error_signature='sig3', inactive=True),
+                self._lesson(error_signature='sig4', superseded_by='x')]
+        self._write_lessons(recs)
+        path = self.state / 'lessons.jsonl'
+        audit = audit_workspace_lessons(path, self.ws, apply=False)
+        self.assertEqual(audit['counts']['absent'], 1)
+        self.assertEqual(audit['counts']['superseded'], 1)
+        self.assertEqual(audit['counts']['supported'], 2)
+        self.assertEqual(audit['counts']['total'], 4)
+        # apply=False leaves the file untouched.
+        self.assertFalse(self._read_lessons()[0].get('inactive'))
+        audit = audit_workspace_lessons(path, self.ws, apply=True)
+        recs = self._read_lessons()
+        self.assertTrue(recs[0].get('inactive'))
+        self.assertTrue(recs[3].get('inactive'))
+        self.assertFalse(recs[1].get('inactive'))
+        # load_workspace_lessons skips absent/inactive/superseded records.
+        hint = load_workspace_lessons(self.state, str(self.ws))
+        self.assertNotIn('sig1', hint)
+        self.assertNotIn('sig3', hint)
+        self.assertNotIn('sig4', hint)
+        self.assertIn('sig2', hint)
+
+    def test_audit_contradicts_and_cycle(self):
+        from harness.sandbox import audit_workspace_lessons
+        recs = [
+            self._lesson(error_signature='sigA', fix_summary='Fix 1'),
+            self._lesson(error_signature='sigA', fix_summary='Fix 2'),
+            # supersede cycle: A -> B -> A
+            self._lesson(error_signature='sigC', lesson_id='c1',
+                         superseded_by='c2'),
+            self._lesson(error_signature='sigC', lesson_id='c2',
+                         superseded_by='c1'),
+            # self-loop
+            self._lesson(error_signature='sigD', lesson_id='d1',
+                         superseded_by='d1'),
+        ]
+        self._write_lessons(recs)
+        audit = audit_workspace_lessons(self.state / 'lessons.jsonl', self.ws)
+        self.assertEqual(audit['counts']['contradicts'], 2)
+        self.assertEqual(audit['counts']['superseded'], 3)
+        self.assertEqual(audit['counts']['supported'], 0)
+
+    def test_audit_no_file_returns_zeroes(self):
+        from harness.sandbox import audit_workspace_lessons
+        audit = audit_workspace_lessons(self.state / 'lessons.jsonl', self.ws)
+        self.assertEqual(audit['counts']['total'], 0)
+
+
+class OrderedCommitQueueTests(unittest.TestCase):
+    def test_ordered_commit_queue_skipped_positions_do_not_strand_later_commits(self):
+        import threading
+        from harness.sandbox import OrderedCommitQueue
+        queue = OrderedCommitQueue(total=2)
+        events = []
+        slot0_started = threading.Event()
+        slot0_release = threading.Event()
+
+        def commit_slot1():
+            queue.commit(1, lambda: events.append('commit1'))
+            events.append('returned1')
+
+        def commit_slot0():
+            def fn():
+                slot0_started.set()
+                slot0_release.wait(timeout=5)
+                events.append('commit0')
+                raise RuntimeError('slot0 failed')
+            try:
+                queue.commit(0, fn)
+            except RuntimeError:
+                events.append('abandoned0')
+
+        # Slot 1 starts first and blocks behind slot 0 (strict order).
+        t1 = threading.Thread(target=commit_slot1)
+        t1.start()
+        t0 = threading.Thread(target=commit_slot0)
+        t0.start()
+        self.assertTrue(slot0_started.wait(timeout=5))
+        self.assertEqual(events, [])
+        self.assertFalse(t1.is_alive() and 'commit1' in events)
+
+        # Slot 0 raises: it must be marked abandoned so slot 1 unblocks.
+        slot0_release.set()
+        t0.join(timeout=5)
+        t1.join(timeout=5)
+        self.assertFalse(t0.is_alive())
+        self.assertFalse(t1.is_alive())
+        self.assertIn('commit0', events)
+        self.assertIn('abandoned0', events)
+        self.assertLess(events.index('commit0'), events.index('commit1'))
+        self.assertIn('returned1', events)
+
+
+class PlanWaveAtomicityTests(unittest.TestCase):
+    def test_failed_sibling_node_patch_is_not_committed(self):
+        """H-7: a failed node in a wave must not let successful siblings
+        leak their patches into the shared plan directory."""
+        import tempfile
+        from pathlib import Path
+        from harness.sandbox import execute_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / 'test_a.py').write_text('a = 1\n')
+            (root / 'test_b.py').write_text('b = 1\n')
+            node0 = make_task(str(root), [str(root / 'test_a.py')])
+            node0['task_id'] = 'node0'
+            node0['mode'] = 'model'
+            node0['test_argv'] = ['/bin/echo', 'node0']
+            node1 = make_task(str(root), [str(root / 'test_b.py')])
+            node1['task_id'] = 'node1'
+            node1['mode'] = 'model'
+            node1['test_argv'] = ['/bin/echo', 'node1']
+
+            def fake_runner(node):
+                if node['task_id'] == 'node0':
+                    return {'task_id': 'node0', 'status': 'blocked',
+                            'reason': 'boom'}
+                return {'task_id': 'node1', 'status': 'succeeded',
+                        'artifact': {'changes.patch': None,
+                                     'after': {'test_b.py': 'b = 2\n'}}}
+
+            plan = {'plan_id': 'wave-atomicity', 'directory': str(root),
+                    'max_parallel': 2, 'nodes': [node0, node1]}
+            out = execute_plan(plan, runner=fake_runner)
+
+            self.assertEqual(out['status'], 'blocked')
+            self.assertEqual(out['failed_node'], 'node0')
+            self.assertEqual((root / 'test_b.py').read_text(), 'b = 1\n')
 
 
 if __name__ == '__main__':
