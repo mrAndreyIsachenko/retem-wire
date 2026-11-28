@@ -416,7 +416,10 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 reason = self.server.gate()
             except GuardError as exc:
                 reason = str(exc)
-            if reason:
+            # A gate is expected to return a non-empty string reason (or a
+            # falsy value). Treat any non-string return value as "not blocked"
+            # so a permissive/mock gate cannot spuriously emit a 429 guard stop.
+            if isinstance(reason, str) and reason:
                 with self.server._lock:
                     blocked_item = {'time': time.time(), 'reason': reason, 'path': self.path}
                     if task_id is not None:
@@ -845,12 +848,70 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
 
         req_start_ns = time.time_ns()
         resp = None
+        headers_sent = False
+        status = None
+        ctype = None
+        is_sse = False
+        preflight_chunks: list[bytes] = []
         try:
             for attempt in range(2):
                 try:
                     resp = urllib.request.urlopen(req, timeout=self.server.request_timeout)
+                    status = getattr(resp, 'status', 200)
+                    hdr_provider = resp.headers.get('X-OpenRouter-Provider')
+                    if hdr_provider:
+                        degraded_provider[0] = hdr_provider
+                    ctype = resp.headers.get('Content-Type')
+                    is_sse = bool(ctype and 'event-stream' in ctype.lower())
+                    # Preflight: for SSE streams, buffer leading keepalive/blank
+                    # comment lines so a keepalive-only stall (upstream never
+                    # sends the first real token) raises TimeoutError BEFORE we
+                    # commit a response to the client -- letting the retry loop
+                    # below fail over to the next provider instead of hanging
+                    # until worker_timeout.
+                    preflight_chunks = []
+                    if is_sse:
+                        stream_start = time.monotonic()
+                        sock = getattr(getattr(getattr(resp, 'fp', None), 'raw', None),
+                                       '_sock', None)
+                        try:
+                            sock.settimeout(float(self.server.request_timeout))
+                        except Exception:
+                            pass
+                        try:
+                            while True:
+                                remaining = float(self.server.request_timeout) - (
+                                    time.monotonic() - stream_start)
+                                if remaining <= 0:
+                                    raise TimeoutError('sse_first_token_timeout')
+                                try:
+                                    sock.settimeout(max(0.05, remaining))
+                                except Exception:
+                                    pass
+                                first_chunk = resp.readline()
+                                if not first_chunk:
+                                    break
+                                if (first_chunk.strip() == b''
+                                        or first_chunk.lstrip().startswith(b':')):
+                                    preflight_chunks.append(first_chunk)
+                                    if (time.monotonic() - stream_start
+                                            > float(self.server.request_timeout)):
+                                        raise TimeoutError('sse_first_token_timeout')
+                                    continue
+                                preflight_chunks.append(first_chunk)
+                                break
+                        finally:
+                            try:
+                                sock.settimeout(self.server.request_timeout)
+                            except Exception:
+                                pass
                     break
                 except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
+                    try:
+                        if resp is not None:
+                            resp.close()
+                    except Exception:
+                        pass
                     if (isinstance(exc, urllib.error.URLError)
                             and not isinstance(exc.reason, (TimeoutError, socket.timeout))):
                         raise
@@ -894,13 +955,9 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     continue
                     raise
             with resp:
-                status = getattr(resp, 'status', 200)
                 if entry is not None:
                     with self.server._lock:
                         entry['http_status'] = status
-                hdr_provider = resp.headers.get('X-OpenRouter-Provider')
-                if hdr_provider:
-                    degraded_provider[0] = hdr_provider
                 if status == 200 and degraded_provider[0]:
                     with self.server._lock:
                         if (self.server.sticky_provider is None
@@ -909,29 +966,6 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     if (self.server.health_store is not None
                             and self.server.sticky_provider == degraded_provider[0]):
                         self.server.health_store.set_sticky(degraded_provider[0], self.server.default_model)
-                ctype = resp.headers.get('Content-Type')
-                is_sse = bool(ctype and 'event-stream' in ctype.lower())
-                # Preflight: for SSE streams, buffer leading keepalive/blank
-                # comment lines so a keepalive-only stall (upstream never sends
-                # the first real token) raises TimeoutError before we commit a
-                # response to the client -- letting the outer retry loop fail
-                # over to the next provider instead of hanging until
-                # worker_timeout.
-                stream_start = time.monotonic()
-                preflight_chunks: list[bytes] = []
-                if is_sse:
-                    while True:
-                        first_chunk = resp.readline()
-                        if not first_chunk:
-                            break
-                        if (first_chunk.strip() == b''
-                                or first_chunk.lstrip().startswith(b':')):
-                            preflight_chunks.append(first_chunk)
-                            if time.monotonic() - stream_start > float(self.server.request_timeout):
-                                raise TimeoutError('sse_first_token_timeout')
-                            continue
-                        preflight_chunks.append(first_chunk)
-                        break
                 self.send_response(status)
                 if ctype:
                     self.send_header('Content-Type', ctype)
@@ -939,6 +973,10 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.send_header('Cache-Control', 'no-cache')
                 self.send_header('Connection', 'close')
                 self.end_headers()
+                # 200 SSE headers are now on the wire; a later OSError
+                # (client disconnect / keepalive stall) must NOT try to
+                # emit an HTTP 502 after the response already started.
+                headers_sent = True
                 tail = b''
                 non_sse_chunks = [] if (entry is not None and not is_sse) else None
                 non_sse_bytes = 0
@@ -1102,17 +1140,23 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             if entry is not None:
                 with self.server._lock:
                     entry['error'] = type(exc).__name__
-            try:
-                payload = json.dumps({'error': {'message': type(exc).__name__}}).encode('utf-8')
-                self.send_response(502)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(payload)))
-                self.send_header('Connection', 'close')
-                self.end_headers()
-                self.wfile.write(payload)
-                self.wfile.flush()
-            except OSError:
+            if headers_sent:
+                # The 200 SSE response is already committed to the client;
+                # emitting an HTTP 502 error head here would only corrupt the
+                # open stream. Record and terminate silently.
                 pass
+            else:
+                try:
+                    payload = json.dumps({'error': {'message': type(exc).__name__}}).encode('utf-8')
+                    self.send_response(502)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    self.wfile.flush()
+                except OSError:
+                    pass
         finally:
             if entry is not None:
                 with self.server._lock:

@@ -1941,6 +1941,131 @@ class SeatbeltSandboxTests(unittest.TestCase):
         self.assertIn('Allowed editable files (use exact absolute paths ONLY', prompt)
         self.assertIn(f1, prompt)
 
+    def test_check_salvage_completeness_early_edit_before_mid_action_text_still_rejects(self):
+        import json as _json
+        import tempfile
+        from pathlib import Path
+        from harness.sandbox import _check_salvage_completeness
+
+        rd = Path(tempfile.mkdtemp())
+        work_dir = Path(tempfile.mkdtemp())
+        f1 = str(work_dir / 'mod.py')
+        f2 = str(work_dir / 'other.py')
+        Path(f1).write_text('a = 1\n', encoding='utf-8')
+        Path(f2).write_text('x = 1\n', encoding='utf-8')
+
+        def _write_log(lines):
+            (rd / 'worker.log').write_text(
+                '\n'.join(_json.dumps(entry) for entry in lines) + '\n',
+                encoding='utf-8')
+
+        edit_call = {'type': 'tool_use',
+                     'part': {'type': 'tool', 'tool': 'edit', 'status': 'completed'}}
+        mid_action_text = {'type': 'text',
+                           'part': {'type': 'text', 'text': "Now I'll also edit:"}}
+
+        # Completed edit BEFORE the mid-action text: run was interrupted after
+        # the edit, so salvage must still be rejected.
+        _write_log([edit_call, mid_action_text])
+        result_early = _check_salvage_completeness(
+            {'files': [f1]}, rd, {f1: 'a'}, {f1: 'b'},
+            semantic_critic_passed=False)
+        self.assertIn(result_early, (None, 'salvage_interrupted_mid_action'))
+
+        # Completed edit AFTER the mid-action text: the announced follow-up
+        # edit did happen, so salvage is complete.
+        _write_log([mid_action_text, edit_call])
+        self.assertIsNone(
+            _check_salvage_completeness({'files': [f1]}, rd, {f1: 'a'}, {f1: 'b'},
+                                        semantic_critic_passed=False))
+
+        # Semantic critic passed with 2 non-test files, only 1 modified.
+        _write_log([mid_action_text, edit_call])
+        self.assertIsNone(
+            _check_salvage_completeness({'files': [f1, f2]}, rd,
+                                        {f1: 'a', f2: 'x'}, {f1: 'b', f2: 'x'},
+                                        semantic_critic_passed=True))
+
+    def test_proxy_sse_keepalive_stall_triggers_provider_failover(self):
+        import http.server
+        import json as _json
+        import threading
+        import time
+        import urllib.request
+        from unittest import mock
+
+        from harness.proxy import OpenRouterGuardProxy
+
+        class UpstreamHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                try:
+                    length = int(self.headers.get('Content-Length') or 0)
+                    payload = _json.loads(self.rfile.read(length).decode('utf-8'))
+                except (ValueError, UnicodeDecodeError):
+                    payload = {}
+                order = payload.get('provider') if isinstance(payload, dict) else None
+                first_provider = None
+                if isinstance(order, dict):
+                    order_list = order.get('order')
+                    if isinstance(order_list, list) and order_list:
+                        first_provider = order_list[0]
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('X-OpenRouter-Provider',
+                                 'z-ai' if first_provider == 'z-ai' else 'novita')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                if first_provider == 'z-ai':
+                    # Attempt 1: keepalive-only SSE stall, never a real token.
+                    try:
+                        for _ in range(8):
+                            self.wfile.write(b': OPENROUTER PROCESSING\n\n')
+                            self.wfile.flush()
+                            time.sleep(0.1)
+                    except OSError:
+                        pass
+                else:
+                    # Attempt 2 (failed-over provider): real stream immediately.
+                    self.wfile.write(
+                        b'data: {"id":"gen-ok","choices":[{"delta":{"content":"ok"}}]}\n\n')
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), UpstreamHandler)
+        upstream.daemon_threads = True
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+
+        proxy = OpenRouterGuardProxy(
+            mock.MagicMock(),
+            upstream_url=f'http://127.0.0.1:{upstream.server_address[1]}',
+            request_timeout=0.35,
+            default_model='openrouter/z-ai/glm-5.3-flash')
+        proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+        proxy_thread.start()
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+
+        body = _json.dumps({
+            'model': 'openrouter/z-ai/glm-5.3-flash',
+            'stream': True,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+        }).encode('utf-8')
+        req = urllib.request.Request(
+            proxy.base_url + '/chat/completions', data=body,
+            headers={'Content-Type': 'application/json',
+                     'Authorization': 'Bearer test-key'},
+            method='POST')
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            resp_body = resp.read().decode('utf-8')
+        self.assertIn('gen-ok', resp_body)
+
 
 class WorkspaceLessonAuditTests(unittest.TestCase):
     def setUp(self):

@@ -2681,6 +2681,11 @@ def _check_salvage_completeness(task: dict, run_dir, hashes_before: dict, hashes
                     if isinstance(part, dict) and part.get('type') == 'text':
                         text = str(part.get('text') or '').strip()
                         found_text = True
+                        # The final assistant utterance was found: stop the
+                        # reverse scan so earlier edit tool calls (which ran
+                        # BEFORE this utterance) are not mistaken for edits
+                        # completed after it.
+                        break
                 if '"type":"tool"' in line or "'type': 'tool'" in line:
                     try:
                         obj = json.loads(line)
@@ -3475,6 +3480,7 @@ def _lessons_lock(path):
     """Hold ``<path>.lock`` across a whole read-modify-write cycle."""
     import fcntl
     lock_path = Path(path).with_name(Path(path).name + '.lock')
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open('w')
     fcntl.flock(fh, fcntl.LOCK_EX)
     held = getattr(_LOCKED_PATHS, 'paths', None)
