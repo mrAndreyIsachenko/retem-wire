@@ -13,6 +13,7 @@ import difflib
 import fcntl
 import fnmatch
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -53,6 +54,7 @@ from .finops import (
     fetch_generation,
     fetch_generation_settled,
     locks,
+    merge_session_snapshots,
     metrics,
     number,
     prior_cost,
@@ -293,6 +295,16 @@ def build_test_env_overrides(task: dict, *, run_dir: Path | None = None) -> dict
         (sb_tmp / 'dbt_logs').mkdir(parents=True, exist_ok=True)
         (sb_tmp / 'dbt_target').mkdir(parents=True, exist_ok=True)
         (sb_tmp / 'pytest_cache').mkdir(parents=True, exist_ok=True)
+        xdg_cache = sb_tmp / 'xdg_cache'
+        uv_cache = sb_tmp / 'uv_cache'
+        npm_cache = sb_tmp / 'npm_cache'
+        harness_state = sb_tmp / 'harness_state'
+        for cache_dir in (xdg_cache, uv_cache, npm_cache, harness_state):
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        env.setdefault('XDG_CACHE_HOME', str(xdg_cache))
+        env.setdefault('UV_CACHE_DIR', str(uv_cache))
+        env.setdefault('NPM_CONFIG_CACHE', str(npm_cache))
+        env['HARNESS_STATE_DIR'] = str(harness_state)
         env.setdefault('TMPDIR', str(sb_tmp))
         env.setdefault('TEMP', str(sb_tmp))
         env.setdefault('TMP', str(sb_tmp))
@@ -2505,7 +2517,8 @@ def preflight(cli, task, run_dir, *, base_url=None, check=False):
     except (ValueError, TypeError, AttributeError, KeyError):
         raise GuardError('configuration_response_invalid') from None
 
-def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref=None):
+def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref=None,
+              ledger_session_id=None, prior_session_ids=()):
     sid = result['session_id']
     skeletons = build_file_skeletons(task['files'])
     if '[CURRENT_PATCH]' not in task['prompt']:
@@ -2577,7 +2590,12 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
                 snap = snapshot(db, sid)
                 proxy_summary = proxy.summary() if proxy is not None else None
                 if snap is not None:
-                    capture_requests(run_dir, sid, snap, proxy_summary)
+                    ledger_sid = ledger_session_id or sid
+                    all_sids = list(dict.fromkeys([*prior_session_ids, sid]))
+                    merged_snap = merge_session_snapshots(
+                        [*(snapshot(db, s) for s in prior_session_ids), snap]) or snap
+                    capture_requests(run_dir, ledger_sid, merged_snap, proxy_summary,
+                                     session_ids=all_sids)
                     m = metrics(snap)
                     result.update(steps=m['steps'], observed_cost=m['cost'])
                     if m['steps'] != last_reported_step:
@@ -2609,7 +2627,12 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
                     proxy_summary = proxy.summary() if proxy is not None else None
                     if final is None:
                         raise GuardError('missing_final_telemetry')
-                    capture_requests(run_dir, sid, final, proxy_summary)
+                    ledger_sid = ledger_session_id or sid
+                    all_sids = list(dict.fromkeys([*prior_session_ids, sid]))
+                    merged_snap = merge_session_snapshots(
+                        [*(snapshot(db, s) for s in prior_session_ids), final]) or final
+                    capture_requests(run_dir, ledger_sid, merged_snap, proxy_summary,
+                                     session_ids=all_sids)
                     m = metrics(final)
                     result.update(steps=m['steps'], observed_cost=m['cost'])
                     if proxy is not None and proxy.blocked_reason:
@@ -2629,8 +2652,13 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
         try:
             proxy_summary = proxy.summary() if proxy is not None else None
             final = snapshot(db, sid)
+            ledger_sid = ledger_session_id or sid
+            all_sids = list(dict.fromkeys([*prior_session_ids, sid]))
             if final is not None:
-                capture_requests(run_dir, sid, final, proxy_summary)
+                merged_snap = merge_session_snapshots(
+                    [*(snapshot(db, s) for s in prior_session_ids), final]) or final
+                capture_requests(run_dir, ledger_sid, merged_snap, proxy_summary,
+                                 session_ids=all_sids)
                 m = metrics(final)
                 result.update(steps=m['steps'], observed_cost=m['cost'])
                 if (naturally_exited and proc.returncode == 0 and m['steps']
@@ -2639,7 +2667,8 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
                 elif proxy_summary is not None and can_settle_from_proxy_local(final, proxy_summary):
                     result['cost'] = m['cost']
             elif proxy_summary is not None and (proxy_summary['dispatched'] or proxy_summary['blocked']):
-                capture_requests(run_dir, sid, {'cost': 0.0, 'messages': []}, proxy_summary)
+                capture_requests(run_dir, ledger_sid, {'cost': 0.0, 'messages': []}, proxy_summary,
+                                 session_ids=all_sids)
                 if proxy_summary['dispatched_count'] == 0 and proxy_summary['blocked_count'] > 0:
                     result['cost'] = 0.0
         except (OSError, ValueError, sqlite3.Error, GuardError):
@@ -4185,6 +4214,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                         if snapshot(db, sid) is not None:
                             raise GuardError('session_id_collision')
                         result['session_id'] = sid
+                        result['session_ids'] = [sid]
                         originals = {name: (Path(name).read_bytes() if Path(name).is_file() else None)
                                      for name in task['files']}
                         if task.get('include_prior_feedback', True):
@@ -4324,6 +4354,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             ):
                                 raise GuardError(salvage_candidate)
                             repair_salvage_reason = None
+                            last_critic_hashes = None
+                            last_critic_issues = None
                             if repair_eligible:
                                 if salvage_candidate is not None:
                                     event(run_dir, 'salvage_micro_repair_started', reason=salvage_candidate)
@@ -4367,6 +4399,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     sid2 = 'ses_' + uuid.uuid4().hex[:26]
                                     result['session_id'] = sid2
                                     result['micro_repair_session_id'] = sid2
+                                    if sid2 not in result.setdefault('session_ids', [primary_sid]):
+                                        result['session_ids'].append(sid2)
                                     result['micro_repair_attempted'] = True
                                     result['micro_repair_model'] = repair_model
                                     result['micro_repair_rounds'] = repair_round
@@ -4392,9 +4426,23 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                         except Exception:
                                             pass
                                         try:
+                                            try:
+                                                _mr_params = inspect.signature(
+                                                    model_run).parameters
+                                            except (TypeError, ValueError):
+                                                _mr_params = {}
+                                            _mr_extra = (
+                                                {'ledger_session_id': primary_sid,
+                                                 'prior_session_ids': tuple(
+                                                     s for s in result['session_ids']
+                                                     if s != sid2)}
+                                                if ('ledger_session_id' in _mr_params
+                                                    and 'prior_session_ids' in _mr_params)
+                                                else {})
                                             model_run(cli, db, repair_task, run_dir, result,
                                                       max(0.0, budget - (known_spend or 0.0)),
-                                                      proxy=proxy, started_ref=started_ref)
+                                                      proxy=proxy, started_ref=started_ref,
+                                                      **_mr_extra)
                                         except GuardError as exc:
                                             if (str(exc) in SALVAGEABLE_BLOCK_REASONS
                                                     and _fh(task['files']) != hashes_before_repair):
@@ -4464,11 +4512,24 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                                          run_dir / 'test_after_repair_1.log')
                                         except OSError:
                                             pass
+                                    round_critic_issues: list[str] = []
                                     if result['test_return_code'] == 0:
-                                        break
+                                        round_critic_issues = _evaluate_diff_critic()
+                                        last_critic_hashes = _fh(task['files'])
+                                        last_critic_issues = round_critic_issues
+                                        if round_critic_issues:
+                                            with private_log(run_dir / 'test.log') as f:
+                                                f.write('[DIFF_CRITIC_FAILURE]\n'
+                                                        + '\n'.join(round_critic_issues) + '\n')
+                                            event(run_dir, 'diff_critic_rejected',
+                                                  issues=round_critic_issues)
+                                        else:
+                                            break
                                     if result['test_return_code'] == 124:
                                         break
-                                    if salvage_candidate is not None or repair_salvage_reason is not None:
+                                    if (not round_critic_issues
+                                            and (salvage_candidate is not None
+                                                 or repair_salvage_reason is not None)):
                                         break
                                     if repair_round < max_repair_rounds:
                                         known_spend = (
@@ -4483,11 +4544,19 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                             break
                             if result['test_return_code']:
                                 raise GuardError(salvage_candidate or repair_salvage_reason or 'validation_failed')
-                            post_critic_issues = _evaluate_diff_critic()
+                            used_cached_critic = (
+                                last_critic_hashes is not None
+                                and _fh(task['files']) == last_critic_hashes
+                            )
+                            if used_cached_critic:
+                                post_critic_issues = last_critic_issues
+                            else:
+                                post_critic_issues = _evaluate_diff_critic()
                             if post_critic_issues:
-                                with private_log(run_dir / 'test.log') as f:
-                                    f.write('[DIFF_CRITIC_FAILURE]\n' + '\n'.join(post_critic_issues) + '\n')
-                                event(run_dir, 'diff_critic_rejected', issues=post_critic_issues)
+                                if not used_cached_critic:
+                                    with private_log(run_dir / 'test.log') as f:
+                                        f.write('[DIFF_CRITIC_FAILURE]\n' + '\n'.join(post_critic_issues) + '\n')
+                                    event(run_dir, 'diff_critic_rejected', issues=post_critic_issues)
                                 raise GuardError('reward_hacking_detected')
                             if salvage_candidate is not None or repair_salvage_reason is not None:
                                 salvage_issue = _check_salvage_completeness(

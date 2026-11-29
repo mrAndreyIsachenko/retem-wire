@@ -129,27 +129,45 @@ def request_records(snap, proxy_summary=None, *, model=None, upstream_mode='open
         if not (d.get('http_status') is None and not d.get('generation_id') and d.get('error') == 'URLError')
     ]
     blocked_count = int((proxy_summary or {}).get('blocked_count') or 0)
+    assistant_msgs = [data for kind, data in snap['messages'] if kind == 'assistant']
     idx = 0
-    for kind, data in snap['messages']:
-        if kind != 'assistant':
-            continue
+    remaining_blocked = blocked_count
+
+    def _disp_completed(entry):
+        return entry.get('completed') is True or (
+            'completed' not in entry and entry.get('http_status') == 200
+        )
+
+    for pos, data in enumerate(assistant_msgs):
         local_ids = sorted(set(ids(data)))
-        proxy_gid = dispatched[idx].get('generation_id') if idx < len(dispatched) else None
-        provider_ids = sorted(set(local_ids + ([proxy_gid] if proxy_gid else [])))
         state = 'failed' if data.get('error') else 'finished' if data.get('finish') else 'in_flight'
         cost = data.get('cost')
         if local and cost is None and state == 'finished':
             cost = 0.0
+        remaining_settled_msgs = sum(
+            1 for later in assistant_msgs[pos + 1:]
+            if later.get('finish') or later.get('cost') is not None or ids(later)
+        )
+        remaining_completed_disp = sum(
+            1 for d in dispatched[idx:] if _disp_completed(d)
+        )
+        if (proxy_summary is not None and not local_ids and cost is None
+                and state in {'failed', 'in_flight'} and remaining_blocked > 0
+                and (idx >= len(dispatched)
+                     or (_disp_completed(dispatched[idx])
+                         and remaining_settled_msgs >= remaining_completed_disp))):
+            remaining_blocked -= 1
+            records.append({'ordinal': len(records) + 1, 'time': data.get('time'),
+                            'state': 'blocked_locally', 'finish': data.get('finish'), 'cost': 0.0,
+                            'tokens': data.get('tokens'), 'provider_request_ids': [],
+                            'identity_status': 'blocked_before_dispatch'})
+            continue
+        proxy_gid = dispatched[idx].get('generation_id') if idx < len(dispatched) else None
+        provider_ids = sorted(set(local_ids + ([proxy_gid] if proxy_gid else [])))
         if local_ids:
             identity_status = 'recorded'
         elif proxy_gid:
             identity_status = 'recorded_by_proxy'
-        elif (proxy_summary is not None and idx >= len(dispatched)
-              and blocked_count >= (idx - len(dispatched) + 1)
-              and cost is None and state in {'failed', 'in_flight'}):
-            state = 'blocked_locally'
-            cost = 0.0
-            identity_status = 'blocked_before_dispatch'
         else:
             identity_status = 'not_exposed_by_opencode'
         records.append({'ordinal': len(records) + 1, 'time': data.get('time'),
@@ -167,9 +185,19 @@ def request_records(snap, proxy_summary=None, *, model=None, upstream_mode='open
         idx += 1
     return records
 
-def capture_requests(run_dir, sid, snap, proxy_summary=None):
+def merge_session_snapshots(snaps):
+    """Merge session snapshots into one ledger snapshot (order-preserving)."""
+    valid = [s for s in (snaps or ()) if isinstance(s, dict)]
+    if not valid:
+        return None
+    return {'cost': math.fsum(float(s.get('cost') or 0.0) for s in valid),
+            'messages': [msg for s in valid for msg in (s.get('messages') or [])]}
+
+def capture_requests(run_dir, sid, snap, proxy_summary=None, *, session_ids=None):
     value = {'session_id': sid, 'observed_cost': snap['cost'],
              'requests': request_records(snap, proxy_summary)}
+    if session_ids:
+        value['session_ids'] = list(session_ids)
     if proxy_summary is not None:
         value['proxy'] = proxy_summary
     path = Path(run_dir) / 'requests.json'
@@ -267,7 +295,8 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
             raise GuardError('conservative_cap_too_low')
         bills = [{'id': None, 'resolution': 'conservative_step_cap', 'ordinal': 0, 'total_cost': cap}]
     else:
-        valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id')) if s}
+        valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id'),
+                                  *(result.get('session_ids') or ())) if s}
         if (not rows or evidence.get('session_id') not in valid_sids
                 or ledger.get('session_id') not in valid_sids
                 or evidence.get('session_id') != ledger.get('session_id')

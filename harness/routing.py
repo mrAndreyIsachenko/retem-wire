@@ -266,6 +266,19 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
             healthy = [p for p in order if canonicalize_provider_slug(p) not in degraded]
             demoted = [p for p in order if canonicalize_provider_slug(p) in degraded]
             desired_provider['order'] = healthy + demoted
+            # Degraded providers not listed in ``order`` (e.g. fallback-only
+            # providers OpenRouter may pick with allow_fallbacks) must be
+            # ignored explicitly, otherwise OpenRouter can still route to
+            # them when no ordered provider is available.
+            ignored = [p for p in desired_provider.get('ignore') or [] if isinstance(p, str)]
+            ignored_slugs = {canonicalize_provider_slug(p) for p in ignored}
+            order_slugs = {canonicalize_provider_slug(p) for p in desired_provider['order']}
+            for p in sorted(degraded - order_slugs):
+                if p not in ignored_slugs:
+                    ignored.append(p)
+                    ignored_slugs.add(p)
+            if ignored:
+                desired_provider['ignore'] = ignored
         elif degraded:
             # No explicit order (e.g. FP8 throughput sort): fold degraded
             # providers into the ignore list so OpenRouter skips them.
@@ -402,6 +415,30 @@ def select_diff_critic_model(worker_model: str | None) -> str:
     return DEFAULT_DIFF_CRITIC_MODEL
 
 
+def _sticky_model_key(model: str | None) -> str:
+    """Canonical sticky-store key for ``model`` ('_default' when absent)."""
+    if not isinstance(model, str) or not model.strip():
+        return '_default'
+    m = model.strip()
+    return m if m.startswith('openrouter/') else 'openrouter/' + m
+
+
+def _model_uses_ordered_routing(model: str | None) -> bool:
+    """True iff ``model`` routes via an explicit provider order.
+
+    Throughput-sorted models (no explicit ``order`` list, e.g.
+    deepseek-v4.1-flash-1017) must never keep a sticky provider across
+    tasks or processes.
+    """
+    if model is None or not isinstance(model, str) or not model.strip():
+        return True
+    prefs = MODEL_PROVIDER_PREFS.get(_sticky_model_key(model))
+    if isinstance(prefs, dict) and not (isinstance(prefs.get('order'), list)
+                                       and prefs['order']):
+        return False
+    return True
+
+
 def _primary_provider_for_model(model: str | None) -> str | None:
     """Return the model's preferred primary provider slug from routing prefs."""
     if not isinstance(model, str) or not model.strip():
@@ -466,7 +503,11 @@ class ProviderHealthStore:
                     continue
                 if isinstance(value.get('provider'), str):
                     value = {**value, 'provider': canonicalize_provider_slug(value['provider'])}
-                canonical_sticky[str(key)] = value
+                canonical = (str(key) if str(key) == '_default'
+                             else _sticky_model_key(str(key)))
+                # Later entries win on alias collisions; dict assignment
+                # keeps the most recently loaded (canonical/newer) value.
+                canonical_sticky[canonical] = value
         return {
             'degraded': canonical_degraded,
             'sticky': canonical_sticky,
@@ -521,8 +562,19 @@ class ProviderHealthStore:
         """Sticky provider for ``model`` (or the default key), unless degraded."""
         with self._lock:
             moment = self._now(now)
-            key = model if model else '_default'
+            key = _sticky_model_key(model)
             state = self._load()
+            # Throughput-sorted models never keep sticky pins: drop any
+            # existing entry (canonical or legacy alias) immediately.
+            if not _model_uses_ordered_routing(model):
+                stale_keys = [k for k, entry in state['sticky'].items()
+                              if isinstance(entry, dict)
+                              and _sticky_model_key(str(k)) == key]
+                if stale_keys:
+                    for k in stale_keys:
+                        state['sticky'].pop(k, None)
+                    self._persist(state)
+                return None
             entry = state['sticky'].get(key)
             if not isinstance(entry, dict):
                 return None
@@ -557,6 +609,9 @@ class ProviderHealthStore:
         provider = canonicalize_provider_slug(provider)
         if not provider:
             return
+        if not _model_uses_ordered_routing(model):
+            # Throughput-sorted models must not persist sticky pins.
+            return
         with self._lock:
             moment = self._now(now)
             state = self._load()
@@ -571,7 +626,7 @@ class ProviderHealthStore:
             if any(p == provider and expiry > moment
                    for p, expiry in state['degraded'].items()):
                 return
-            key = model if model else '_default'
+            key = _sticky_model_key(model)
             state['sticky'][key] = {'provider': provider,
                                     'expiry': moment + self.ttl_seconds}
             self._persist(state)

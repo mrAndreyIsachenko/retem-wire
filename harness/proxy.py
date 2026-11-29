@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -146,26 +147,20 @@ def _payload_has_exec_tool(payload):
     return False
 
 
-#: Tools that can execute code or reach runtime/external data sources.
-#: Their presence forces full PHI canary egress checks even when the rest of
-#: the tool set looks like a static file worker.
-_RUNTIME_DATA_OR_EXEC_TOOLS = frozenset({
-    'bash', 'sh', 'zsh', 'shell', 'exec', 'terminal', 'test',
-    'webfetch', 'websearch', 'fetch', 'http',
-    'query_warehouse', 'execute_sql', 'run_sql', 'sql_query',
+#: Strict allowlist for static file-worker payloads. Any tool outside this
+#: set forces full PHI canary egress checks even when the rest of the tool
+#: set looks like a static file worker.
+_STATIC_FILE_WORKER_TOOLS = frozenset({
+    'read', 'edit', 'write', 'multiedit', 'apply_patch', 'grep', 'glob',
+    'ls', 'list', 'todowrite', 'todoread', 'skill', 'question', 'lsp',
 })
-
-#: Prefixes identifying MCP or SQL-backed tools that may reach live data.
-_RUNTIME_TOOL_NAME_PREFIXES = ('mcp_', 'mcp-', 'sql_')
 
 
 def _payload_is_static_file_worker_only(payload) -> bool:
-    """True iff no declared tool can execute code or reach runtime data.
+    """True iff every declared tool is in the static file-worker allowlist.
 
-    Uses a capability denylist instead of a file-worker allowlist, so
-    harmless non-exec metadata tools (``todowrite``, ``todoread``, ``skill``,
-    ``question``, ...) that OpenCode workers declare alongside
-    ``read``/``edit`` do not disqualify the payload.
+    Uses a strict allowlist instead of a capability denylist, so any
+    unknown / MCP / SQL-backed tool disqualifies the payload.
     """
     if not isinstance(payload, dict):
         return False
@@ -181,13 +176,129 @@ def _payload_is_static_file_worker_only(payload) -> bool:
         if not isinstance(name, str):
             return False
         n = name.lower()
-        if not n:
-            return False
-        if n in _RUNTIME_DATA_OR_EXEC_TOOLS:
-            return False
-        if n.startswith(_RUNTIME_TOOL_NAME_PREFIXES):
+        if not n or n not in _STATIC_FILE_WORKER_TOOLS:
             return False
     return True
+
+
+#: Tool names whose arguments may carry file contents (and thus PHI).
+_EDIT_TOOL_NAMES = frozenset({'edit', 'write', 'multiedit', 'apply_patch'})
+#: Argument keys holding a target file path.
+_PATH_ARG_KEYS = ('filePath', 'file_path', 'path')
+#: patchText header lines naming a target file.
+_PATCH_FILE_HEADER_RE = re.compile(r'^\*\*\* (?:Update|Add) File: (.+)$', re.MULTILINE)
+
+
+def _edit_arg_paths(args: dict) -> list[str]:
+    """Target file paths named by one edit/write tool-call argument dict."""
+    paths = []
+    for key in _PATH_ARG_KEYS:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            paths.append(value.strip())
+    patch = args.get('patchText')
+    if isinstance(patch, str):
+        paths.extend(m.strip() for m in _PATCH_FILE_HEADER_RE.findall(patch))
+    return paths
+
+
+def _extract_allowed_edit_phi_tokens(payload, allowed_files) -> frozenset:
+    """PHI canary tokens present in edit/write tool arguments that target
+    one of ``allowed_files``.
+
+    Static file workers legitimately edit protected files, so their tool
+    arguments may echo PHI already present in those files. Reuses
+    ``collect_baseline_phi_tokens`` on a temp dump of the argument JSON so
+    the exact credential/SSN regexes stay in one place.
+    """
+    if not allowed_files or not isinstance(payload, Mapping):
+        return frozenset()
+    allowed_real = {os.path.realpath(str(p)) for p in allowed_files}
+    messages = payload.get('messages')
+    if not isinstance(messages, list):
+        return frozenset()
+    arg_texts = []
+
+    def _consider(name, args):
+        if not isinstance(args, dict):
+            return
+        if name.lower() not in _EDIT_TOOL_NAMES:
+            return
+        if any(os.path.realpath(p) in allowed_real
+               for p in _edit_arg_paths(args)):
+            arg_texts.append(json.dumps(args))
+
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        calls = msg.get('tool_calls')
+        if isinstance(calls, list):
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get('function') if isinstance(call.get('function'), dict) else {}
+                name = fn.get('name') or call.get('name')
+                if not isinstance(name, str):
+                    continue
+                args = fn.get('arguments')
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except (UnicodeDecodeError, ValueError):
+                        args = None
+                _consider(name, args)
+        content = msg.get('content')
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get('type') == 'tool_use':
+                    name = part.get('name')
+                    if isinstance(name, str):
+                        _consider(name, part.get('input'))
+    if not isinstance(messages, list):
+        return frozenset()
+    tools = payload.get('tools')
+    edit_capable = False
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            tname = tool.get('function', {}).get('name') if isinstance(tool.get('function'), dict) else None
+            tname = tname or tool.get('name')
+            if isinstance(tname, str) and tname.lower() in _EDIT_TOOL_NAMES:
+                edit_capable = True
+                break
+    if edit_capable:
+        # A static file worker's user prompt may specify NEW synthetic fixture
+        # content (e.g. a fresh test SSN) before writing it to a protected
+        # file. Allow plain user prompt text (excluding tool_result blocks),
+        # while assistant/tool outputs must match baseline or allowed-file
+        # edits and secret-only patterns still always block.
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get('role') != 'user':
+                continue
+            content = msg.get('content')
+            if isinstance(content, str) and content:
+                arg_texts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if (isinstance(part, dict)
+                            and part.get('type') != 'tool_result'
+                            and isinstance(part.get('text'), str)):
+                        arg_texts.append(part['text'])
+    if not arg_texts:
+        return frozenset()
+    fd, tmp_name = tempfile.mkstemp(prefix='harness_edit_args.', suffix='.txt')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            handle.write('\n'.join(arg_texts))
+        return frozenset(collect_baseline_phi_tokens([tmp_name]))
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
 
 def _narrow_tools_to_mutations_only(payload: dict) -> list[str]:
@@ -229,6 +340,18 @@ def _effective_latency_threshold():
     if og is not None and hasattr(og, 'PROVIDER_LATENCY_THRESHOLD_SECONDS'):
         return og.PROVIDER_LATENCY_THRESHOLD_SECONDS
     return PROVIDER_LATENCY_THRESHOLD_SECONDS
+
+
+PROVIDER_TTFT_TIMEOUT_SECONDS = 20.0
+
+
+def _effective_ttft_timeout():
+    """Prefer the guard module's TTFT timeout so tests monkeypatching
+    opencode_guard.PROVIDER_TTFT_TIMEOUT_SECONDS take effect."""
+    og = sys.modules.get('opencode_guard')
+    if og is not None and hasattr(og, 'PROVIDER_TTFT_TIMEOUT_SECONDS'):
+        return og.PROVIDER_TTFT_TIMEOUT_SECONDS
+    return PROVIDER_TTFT_TIMEOUT_SECONDS
 
 
 class GuardError(Exception):
@@ -599,17 +722,29 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         enforce_context_budget(payload, max_tokens=8_000,
                                                protected_files=self.server.allowed_files)
                     body = json.dumps(payload).encode('utf-8')
-                enforce_phi = bool(
-                    self.server.enforce_readonly_sql
-                    or not self.server.allowed_files
-                    or not _payload_is_static_file_worker_only(payload)
-                )
+                is_static_worker = (not self.server.enforce_readonly_sql
+                                    and bool(self.server.allowed_files)
+                                    and _payload_is_static_file_worker_only(payload))
+                if self.server.enforce_readonly_sql:
+                    # SQL/runtime access can surface live data: no scoped PHI
+                    # canaries are allowed through.
+                    allowed_phi = frozenset()
+                elif is_static_worker:
+                    allowed_phi = (set(self.server.baseline_phi_tokens)
+                                   | set(collect_baseline_phi_tokens(self.server.allowed_files))
+                                   | set(_extract_allowed_edit_phi_tokens(
+                                       payload, self.server.allowed_files)))
+                else:
+                    # Payloads without a pure static-tool set (including plain
+                    # no-tool chat turns) may still echo baseline PHI already
+                    # present in protected files, but nothing beyond it.
+                    allowed_phi = set(self.server.baseline_phi_tokens)
                 egress_violations = check_egress_payload(
                     payload,
                     allowed_models=self.server.allowed_models,
-                    allowed_phi_tokens=self.server.baseline_phi_tokens,
+                    allowed_phi_tokens=allowed_phi,
                     max_payload_bytes=MAX_EGRESS_PAYLOAD_BYTES,
-                    enforce_phi_canaries=enforce_phi,
+                    enforce_phi_canaries=True,
                 )
                 if egress_violations:
                     with self.server._lock:
@@ -751,7 +886,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=5)
                           if isinstance(messages, list) else None)
             narrow_tools = False
-            if effective_max_steps is not None and turn_index >= effective_max_steps - 1:
+            if effective_max_steps is not None and turn_index >= max(1, effective_max_steps):
                 narrow_tools = True
             elif hard_stall is not None:
                 narrow_tools = True
@@ -989,16 +1124,22 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     # until worker_timeout.
                     preflight_chunks = []
                     if is_sse:
+                        # TTFT budget: a keepalive-only stall must fail over
+                        # within the TTFT timeout, not the full request
+                        # timeout; Phase B gets a looser inter-chunk stall
+                        # timeout (never below 30s).
+                        ttft_budget = min(float(self.server.request_timeout),
+                                          float(_effective_ttft_timeout()))
                         stream_start = time.monotonic()
                         sock = getattr(getattr(getattr(resp, 'fp', None), 'raw', None),
                                        '_sock', None)
                         try:
-                            sock.settimeout(float(self.server.request_timeout))
+                            sock.settimeout(ttft_budget)
                         except Exception:
                             pass
                         try:
                             while True:
-                                remaining = float(self.server.request_timeout) - (
+                                remaining = ttft_budget - (
                                     time.monotonic() - stream_start)
                                 if remaining <= 0:
                                     raise TimeoutError('sse_first_token_timeout')
@@ -1013,7 +1154,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                         or first_chunk.lstrip().startswith(b':')):
                                     preflight_chunks.append(first_chunk)
                                     if (time.monotonic() - stream_start
-                                            > float(self.server.request_timeout)):
+                                            > ttft_budget):
                                         raise TimeoutError('sse_first_token_timeout')
                                     continue
                                 preflight_chunks.append(first_chunk)
@@ -1052,7 +1193,13 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                 break
                         finally:
                             try:
-                                sock.settimeout(self.server.request_timeout)
+                                # Phase B inter-chunk stall timeout: looser
+                                # than the TTFT budget but still bounded, so
+                                # a mid-stream keepalive stall cannot hang
+                                # until worker_timeout.
+                                sock.settimeout(min(
+                                    float(self.server.request_timeout),
+                                    max(float(_effective_ttft_timeout()), 30.0)))
                             except Exception:
                                 pass
                     first_byte_elapsed = time.monotonic() - attempt_start
@@ -1080,7 +1227,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     body, self.path,
                                     default_model=self.server.default_model,
                                     turn_index=turn_index,
-                                    reasoning_max_tokens=self.server.reasoning_max_tokens,
+                                    reasoning_max_tokens=effective_reasoning_max_tokens,
                                     degraded_providers=degraded_snapshot,
                                     sticky_provider=None,
                                     upstream_mode=self.server.upstream_mode,

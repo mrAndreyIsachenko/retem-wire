@@ -6,7 +6,8 @@ from .finops import (DB, LIMITS, SMART_TIER_LIMITS, STATE,
                      _reconcile_locked, auto_reconcile_from_proxy,
                      build_unexposed_settlement_evidence, can_settle_from_proxy_local,
                      capture_requests, connect, event, export_sml_cost_manifest,
-                     fetch_generation, fetch_generation_settled, metrics, number,
+                     fetch_generation, fetch_generation_settled, merge_session_snapshots,
+                     metrics, number,
                      prior_cost, private_log, private_write, reconcile_run,
                      request_records, resolved_cost, snapshot, verify_db, violation)
 from .guards import (
@@ -130,7 +131,7 @@ __all__ = [
     'emit_osc7501', 'format_osc7501', 'herdr_bin', 'is_herdr_active',
     'release_herdr_agent', 'report_herdr_task', 'send_herdr_socket', 'spawn_herdr_pane',
     'format_trace_tree', 'synthesize_spans_from_run_dir', 'sync_state_traces_to_phoenix',
-    'DB', 'LIMITS', 'STATE', 'CLI', 'SALVAGEABLE_BLOCK_REASONS',
+    'DB', 'LIMITS', 'STATE', 'CLI', 'SALVAGEABLE_BLOCK_REASONS', 'merge_session_snapshots',
     '_reconcile_locked', 'auto_reconcile_from_proxy', 'build_unexposed_settlement_evidence',
     'can_settle_from_proxy_local', 'capture_files', 'capture_requests', 'check_patch', 'config_for',
     'connect', 'event', 'execute', 'execute_plan', 'executable_argv', 'fetch_generation', 'fetch_generation_settled',

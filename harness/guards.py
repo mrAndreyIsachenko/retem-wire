@@ -2006,7 +2006,6 @@ def check_egress_payload(
     allowed_models: Iterable[str] | None = None,
     max_payload_bytes: int = MAX_EGRESS_PAYLOAD_BYTES,
     allowed_phi_tokens: Collection[str] | None = None,
-    allow_baseline_for_forbidden_keys: bool = False,
     enforce_phi_canaries: bool = True,
 ) -> list[str]:
     """Validate an outbound LLM request payload before it leaves the local proxy.
@@ -3363,9 +3362,9 @@ def inject_read_guard_hints(
 
     current = new_messages if new_messages is not None else messages
 
-    # b) Count consecutive ``read`` calls across the whole conversation; any
-    #    ``edit`` / ``write`` / ``apply_patch`` resets the streak.
-    consecutive_reads = 0
+    # b) Count consecutive assistant turns containing ``read`` calls; any
+    #    ``edit`` / ``write`` / ``apply_patch`` turn resets the streak.
+    consecutive_read_turns = 0
     for message in current:
         if not isinstance(message, dict):
             continue
@@ -3385,13 +3384,12 @@ def inject_read_guard_hints(
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     names.append(str(block.get("name") or ""))
-        for name in names:
-            if name in _READ_RESET_TOOLS:
-                consecutive_reads = 0
-            elif name in _READ_TOOLS:
-                consecutive_reads += 1
+        if any(name in _READ_RESET_TOOLS for name in names):
+            consecutive_read_turns = 0
+        elif any(name in _READ_TOOLS for name in names):
+            consecutive_read_turns += 1
 
-    if consecutive_reads >= 3:
+    if consecutive_read_turns >= 3:
         target_index: int | None = None
         for index in range(len(current) - 1, -1, -1):
             message = current[index]

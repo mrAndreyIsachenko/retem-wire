@@ -10205,8 +10205,17 @@ class TestProxyDollarKeyStrippingAndToolNarrowing(unittest.TestCase):
                 headers={'Content-Type': 'application/json'}, method='POST')
             with urllib.request.urlopen(request, timeout=15) as resp:
                 upstream_obj = json.loads(resp.read())
-            # Outgoing request: read-only tools removed (turn_index=1 >= max_steps-1=1).
-            self.assertEqual([t['function']['name'] for t in captured[0]['tools']], ['edit'])
+            # Penultimate turn (turn_index=1 < max_steps=2): read-only tools preserved.
+            self.assertEqual([t['function']['name'] for t in captured[0]['tools']],
+                             ['read', 'grep', 'edit'])
+            # Final turn (turn_index=2 >= max_steps=2): read-only tools removed.
+            request2 = urllib.request.Request(
+                base + '/chat/completions',
+                data=request.data,
+                headers={'Content-Type': 'application/json'}, method='POST')
+            with urllib.request.urlopen(request2, timeout=15) as resp2:
+                json.loads(resp2.read())
+            self.assertEqual([t['function']['name'] for t in captured[1]['tools']], ['edit'])
             # Upstream response: `$`-keys stripped from tool-call arguments.
             args = upstream_obj['choices'][0]['message']['tool_calls'][0]['function']['arguments']
             self.assertEqual(json.loads(args), {'path': '/a.py'})
@@ -10664,6 +10673,515 @@ class TestFeedbackLoopAndEgressBoundaryFixes(HarnessTestCase):
         finally:
             edit_proxy.shutdown(); edit_proxy.server_close()
             edit_upstream.shutdown(); edit_upstream.server_close()
+
+
+class TestPost743ed98RuntimeClosure(HarnessTestCase):
+    """Regression coverage for the post-743ed98 runtime closure fixes."""
+
+    # --- helpers -------------------------------------------------------
+    def _post(self, base_url, body, headers=None):
+        data = json.dumps(body).encode()
+        hdrs = {'Content-Type': 'application/json'}
+        hdrs.update(headers or {})
+        request = urllib.request.Request(base_url + '/chat/completions', data=data,
+                                         headers=hdrs, method='POST')
+        try:
+            with urllib.request.urlopen(request, timeout=25) as resp:
+                return resp.status, resp.read().decode('utf-8', 'replace')
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode('utf-8', 'replace')
+
+    def _proxy_ctx(self, **kwargs):
+        import inspect
+        params = inspect.signature(openrouter_proxy).parameters
+        accepts_gate = (len(params) > 1 and
+                        next(iter(params.values())).kind in
+                        (inspect.Parameter.POSITIONAL_ONLY,
+                         inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                         inspect.Parameter.VAR_POSITIONAL))
+        if accepts_gate and 'gate' not in kwargs:
+            kwargs['gate'] = lambda *args, **kw: None
+        if not any(p.kind is p.VAR_KEYWORD for p in params.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+        return openrouter_proxy(**kwargs)
+
+    def test_parallel_reads_in_single_turn_do_not_trigger_read_budget_hint(self):
+        import harness.guards as guards_mod
+        warning = getattr(guards_mod, '_READ_BUDGET_WARNING', None)
+
+        def read_call(i):
+            return {'role': 'assistant', 'tool_calls': [{
+                'id': 'r%d' % i, 'type': 'function',
+                'function': {'name': 'read',
+                             'arguments': json.dumps({'filePath': '/tmp/f%d.py' % i})}}]}
+
+        def tool_result(i):
+            return {'role': 'tool', 'tool_call_id': 'r%d' % i, 'content': 'x = 1\n'}
+
+        def has_budget_hint(messages):
+            for message in messages:
+                text = _message_text(message)
+                if not isinstance(text, str):
+                    continue
+                if warning and warning in text:
+                    return True
+                lowered = text.lower()
+                if '_read_budget' in lowered or 'read budget' in lowered:
+                    return True
+            return False
+
+        parallel = [{'role': 'user', 'content': 'read three files'}]
+        parallel.append({'role': 'assistant',
+                         'tool_calls': [read_call(i)['tool_calls'][0] for i in range(3)]})
+        parallel.extend(tool_result(i) for i in range(3))
+        updated, _count = inject_read_guard_hints([dict(m) for m in parallel])
+        self.assertFalse(has_budget_hint(updated))
+
+        sequential = [{'role': 'user', 'content': 'read three files'}]
+        for i in range(3):
+            sequential.append(read_call(i))
+            sequential.append(tool_result(i))
+        updated_seq, _count2 = inject_read_guard_hints([dict(m) for m in sequential])
+        self.assertTrue(has_budget_hint(updated_seq))
+
+    def test_provider_health_canonical_key_and_no_sticky_for_throughput_model(self):
+        from harness.routing import _sticky_model_key
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'health.json')
+            store = ProviderHealthStore(path)
+            store.set_sticky('Z.AI', 'z-ai/glm-5.3-flash')
+
+            bare = store.get_sticky('z-ai/glm-5.3-flash')
+            prefixed = store.get_sticky('openrouter/z-ai/glm-5.3-flash')
+            self.assertIsNotNone(bare)
+            self.assertEqual(bare, prefixed)
+            self.assertEqual(len([k for k in (json.loads(Path(path).read_text(
+                encoding='utf-8')).get('sticky') or {})
+                if _sticky_model_key(str(k)) == _sticky_model_key(
+                    'z-ai/glm-5.3-flash')]), 1)
+
+            deepseek = 'deepseek/deepseek-v4.1-flash-1017'
+            seeded = json.loads(Path(path).read_text(encoding='utf-8'))
+            seeded.setdefault('sticky', {})[_sticky_model_key(deepseek)] = {
+                'provider': 'deepinfra', 'expiry': 9999999999.0}
+            Path(path).write_text(json.dumps(seeded), encoding='utf-8')
+
+            self.assertIsNone(store.get_sticky(deepseek))
+            self.assertIsNone(store.get_sticky('openrouter/' + deepseek))
+            reloaded = json.loads(Path(path).read_text(encoding='utf-8'))
+            self.assertNotIn(_sticky_model_key(deepseek), reloaded.get('sticky') or {})
+
+    def test_sse_keepalive_stall_retries_on_ttft_timeout(self):
+        import harness.proxy as proxy_mod
+        import time
+        import unittest.mock as _mock
+
+        state = {'calls': 0}
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(length)
+                state['calls'] += 1
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                if state['calls'] == 1:
+                    for _ in range(6):
+                        self.wfile.write(b': OPENROUTER PROCESSING\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.1)
+                payload = json.dumps({'id': 'gen-1', 'choices': [
+                    {'delta': {'content': 'ok'}}]}).encode()
+                self.wfile.write(b'data: ' + payload + b'\n\n')
+                self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        status = None
+        elapsed = None
+        try:
+            with _mock.patch.object(proxy_mod, 'PROVIDER_TTFT_TIMEOUT_SECONDS', 0.25,
+                                    create=True):
+                with self._proxy_ctx(upstream_url=base, request_timeout=10.0) as proxy:
+                    port = proxy.server_address[1]
+                    started = time.monotonic()
+                    status, _text = self._post(
+                        'http://127.0.0.1:%d' % port,
+                        {'model': GLM, 'stream': True,
+                         'messages': [{'role': 'user', 'content': 'hi'}]})
+                    elapsed = time.monotonic() - started
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(state['calls'], 2)
+        self.assertLess(elapsed, 8.0)
+
+    def test_static_worker_provenance_egress_blocks_unallowed_tool_result_and_custom_tool(self):
+        upstream, _captured = _scripted_upstream([{'status': 200} for _ in range(6)])
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                allowed = os.path.join(tmp, 'allowed.py')
+                Path(allowed).write_text('VALUE = 0\n', encoding='utf-8')
+                other = os.path.join(tmp, 'other.py')
+                Path(other).write_text('SECRET = 0\n', encoding='utf-8')
+                with self._proxy_ctx(upstream_url=base, allowed_files=[allowed],
+                                     enforce_egress_guard=True) as proxy:
+                    url = 'http://127.0.0.1:%d' % proxy.server_address[1]
+                    tools = [{'type': 'function',
+                              'function': {'name': 'read', 'parameters': {'type': 'object'}}},
+                             {'type': 'function',
+                              'function': {'name': 'edit', 'parameters': {'type': 'object'}}}]
+
+                    edit_body = {
+                        'model': GLM, 'tools': tools,
+                        'messages': [{'role': 'user', 'content': 'update the allowed file'},
+                                     {'role': 'assistant', 'tool_calls': [{
+                                         'id': 'e1', 'type': 'function',
+                                         'function': {'name': 'edit',
+                                                      'arguments': json.dumps({
+                                                          'filePath': allowed,
+                                                          'oldString': 'VALUE = 0',
+                                                          'newString': 'VALUE = 1  # ssn 123-45-6789'})}}]}],
+                    }
+                    status_edit, _ = self._post(url, edit_body)
+                    self.assertEqual(status_edit, 200)
+
+                    tool_body = {
+                        'model': GLM, 'tools': tools,
+                        'messages': [{'role': 'user', 'content': 'read other'},
+                                     {'role': 'assistant', 'tool_calls': [{
+                                         'id': 'r1', 'type': 'function',
+                                         'function': {'name': 'read',
+                                                      'arguments': json.dumps({'filePath': other})}}]},
+                                     {'role': 'tool', 'tool_call_id': 'r1',
+                                      'content': 'patient ssn 123-45-6789'}],
+                    }
+                    status_tool, _ = self._post(url, tool_body)
+                    self.assertGreaterEqual(status_tool, 400)
+
+                    custom_tools = [*tools, {'type': 'function',
+                                             'function': {'name': 'snowflake_query',
+                                                          'parameters': {'type': 'object'}}}]
+                    custom_body = {
+                        'model': GLM, 'tools': custom_tools,
+                        'messages': [{'role': 'user', 'content': 'run snowflake_query'},
+                                     {'role': 'assistant', 'tool_calls': [{
+                                         'id': 'q1', 'type': 'function',
+                                         'function': {'name': 'snowflake_query',
+                                                      'arguments': json.dumps({
+                                                          'sql': "select '123-45-6789' as ssn"})}}]}],
+                    }
+                    status_custom, _ = self._post(url, custom_body)
+                    self.assertGreaterEqual(status_custom, 400)
+
+                    unauth_assistant_body = {
+                        'model': GLM, 'tools': tools,
+                        'messages': [{'role': 'user', 'content': 'check status'},
+                                     {'role': 'assistant',
+                                      'content': 'patient ssn 654-32-1098'}],
+                    }
+                    status_asst, _ = self._post(url, unauth_assistant_body)
+                    self.assertGreaterEqual(status_asst, 400)
+
+                    tool_result_part_body = {
+                        'model': GLM, 'tools': tools,
+                        'messages': [{'role': 'user',
+                                      'content': [{'type': 'tool_result',
+                                                   'text': 'patient ssn 456-78-9012'}]}],
+                    }
+                    status_tr, _ = self._post(url, tool_result_part_body)
+                    self.assertGreaterEqual(status_tr, 400)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_last_turn_tool_narrowing_preserves_read_on_penultimate_turn(self):
+        upstream, captured = _scripted_upstream([{'status': 200} for _ in range(4)])
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        try:
+            with self._proxy_ctx(upstream_url=base, max_steps=4) as proxy:
+                port = proxy.server_address[1]
+                url = 'http://127.0.0.1:%d' % port
+                tools = [{'type': 'function',
+                          'function': {'name': 'read', 'parameters': {'type': 'object'}}},
+                         {'type': 'function',
+                          'function': {'name': 'edit', 'parameters': {'type': 'object'}}}]
+
+                def turn_body(index):
+                    messages = [{'role': 'user', 'content': 'go'}]
+                    for step in range(index):
+                        messages.append({'role': 'assistant', 'content': 'step %d' % step})
+                    return {'model': GLM, 'messages': messages, 'tools': tools}
+
+                def names(payload):
+                    return [t.get('function', {}).get('name')
+                            for t in (payload.get('tools') or [])]
+
+                # Advance proxy turn_index to 1, 2, then 3 (max_steps - 1): no narrowing.
+                self._post(url, turn_body(1))
+                self._post(url, turn_body(2))
+                self._post(url, turn_body(3))
+                self.assertIn('read', names(captured[-1]))
+
+                # turn_index == 4 (max_steps): narrowing applies.
+                self._post(url, turn_body(4))
+                self.assertNotIn('read', names(captured[-1]))
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_auto_reconcile_multi_session_primary_plus_two_repair_rounds(self):
+        import harness.finops as finops_mod
+
+        with tempfile.TemporaryDirectory() as run_dir:
+            sids = ['primary-sid', 'repair-sid-1', 'repair-sid-2']
+            snaps = []
+            billed = {}
+            expected = 0.0
+            for sid in sids:
+                messages = []
+                for idx in range(7):
+                    gid = 'gen-%s-%d' % (sid, idx)
+                    billed[gid] = 0.001
+                    messages.append(('assistant', {'id': gid, 'cost': 0.001,
+                                                   'finish': 'stop',
+                                                   'tokens': {'input': 10, 'output': 2}}))
+                snaps.append({'cost': 0.007, 'messages': messages})
+                expected += 0.007
+            merged = finops_mod.merge_session_snapshots(snaps)
+            capture_requests(run_dir, sids[0], merged, None, session_ids=sids)
+            result = {'task_id': 't-multi', 'session_id': sids[0],
+                      'micro_repair_session_id': sids[2],
+                      'status': 'validation_passed'}
+            path = Path(run_dir) / 'result.json'
+            path.write_text(json.dumps(result), encoding='utf-8')
+
+            def fake_fetch(gid):
+                return {'id': gid, 'total_cost': billed[gid],
+                        'native_finish_reason': 'stop'}
+
+            outcome = auto_reconcile_from_proxy(run_dir, path, result,
+                                               fetch=fake_fetch, db=None)
+            self.assertIsNotNone(outcome)
+            record = json.loads((Path(run_dir) / 'billing-reconciliation.json')
+                                .read_text(encoding='utf-8'))
+            self.assertEqual(record['session_id'], sids[0])
+            self.assertAlmostEqual(record['cost'], expected, places=6)
+            self.assertNotIn('complete_request_coverage_required',
+                             json.dumps(record))
+
+        # Replay real 50dd39a3 pattern: SQLite messages omit gen-* IDs, primary
+        # and repair each end with a pre-dispatch step_limit block, and IDs come
+        # strictly from proxy_summary['dispatched'].
+        with tempfile.TemporaryDirectory() as run_dir2:
+            snap_primary = {'cost': 0.015, 'messages': [
+                ('assistant', {'cost': 0.009, 'finish': 'tool-calls',
+                               'tokens': {'input': 10, 'output': 2}}),
+                ('assistant', {'cost': 0.006, 'finish': 'tool-calls',
+                               'tokens': {'input': 10, 'output': 2}}),
+                ('assistant', {'cost': None, 'finish': None, 'tokens': None}),
+            ]}
+            snap_repair = {'cost': 0.004, 'messages': [
+                ('assistant', {'cost': 0.004, 'finish': 'stop',
+                               'tokens': {'input': 10, 'output': 2}}),
+                ('assistant', {'cost': None, 'finish': None, 'tokens': None}),
+            ]}
+            proxy_summary = {
+                'dispatched_count': 3, 'blocked_count': 2,
+                'blocked_reason': 'step_limit',
+                'dispatched': [
+                    {'seq': 1, 'http_status': 200, 'generation_id': 'gen-p1',
+                     'stream_cost': 0.009, 'completed': True},
+                    {'seq': 2, 'http_status': 200, 'generation_id': 'gen-p2',
+                     'stream_cost': 0.006, 'completed': True},
+                    {'seq': 3, 'http_status': 200, 'generation_id': 'gen-r1',
+                     'stream_cost': 0.004, 'completed': True},
+                ],
+                'blocked': [{'time': 1.0, 'reason': 'step_limit'},
+                            {'time': 2.0, 'reason': 'step_limit'}],
+            }
+            merged2 = finops_mod.merge_session_snapshots([snap_primary, snap_repair])
+            capture_requests(run_dir2, 'ses-p', merged2, proxy_summary,
+                             session_ids=['ses-p', 'ses-r'])
+            result2 = {'task_id': 't-50dd39a3', 'session_id': 'ses-p',
+                       'micro_repair_session_id': 'ses-r',
+                       'session_ids': ['ses-p', 'ses-r'],
+                       'observed_cost': 0.019,
+                       'status': 'blocked', 'reason': 'step_limit'}
+            path2 = Path(run_dir2) / 'result.json'
+            path2.write_text(json.dumps(result2), encoding='utf-8')
+            billed2 = {'gen-p1': 0.009, 'gen-p2': 0.006, 'gen-r1': 0.004}
+            rec2 = auto_reconcile_from_proxy(
+                run_dir2, path2, result2,
+                fetch=lambda gid: {'id': gid, 'total_cost': billed2[gid],
+                                   'native_finish_reason': 'stop'},
+                db=None)
+            self.assertIsNotNone(rec2)
+            self.assertAlmostEqual(rec2['cost'], 0.019, places=6)
+
+    def test_micro_repair_critic_in_loop_and_test_env_isolation(self):
+        import subprocess
+        import unittest.mock as _mock
+        import harness.sandbox as sandbox_mod
+
+        build_env = getattr(sandbox_mod, 'build_test_env_overrides', None)
+        if build_env is None:
+            self.skipTest('build_test_env_overrides unavailable')
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / 'run'
+            run_dir.mkdir()
+            target = str(Path(tmp) / 'target.py')
+            Path(target).write_text('VALUE = 0\n', encoding='utf-8')
+            task = {'task_id': 't-env', 'directory': tmp, 'files': [target],
+                    'test_argv': [sys.executable, '-c', 'pass']}
+            with _mock.patch.dict(os.environ,
+                                  {'HARNESS_STATE_DIR': '/tmp/leaked-state'},
+                                  clear=False):
+                overrides = build_env(task, run_dir=str(run_dir))
+            self.assertTrue(overrides)
+            for key in ('HARNESS_STATE_DIR', 'UV_CACHE_DIR', 'XDG_CACHE_HOME',
+                        'NPM_CONFIG_CACHE'):
+                self.assertIn(key, overrides)
+                self.assertNotEqual(str(overrides[key]), '/tmp/leaked-state')
+                self.assertNotIn('leaked-state', str(overrides[key]))
+            for key in ('UV_CACHE_DIR', 'XDG_CACHE_HOME', 'NPM_CONFIG_CACHE'):
+                self.assertTrue(str(overrides[key]).startswith(
+                    str(Path(overrides['TMPDIR']))))
+
+        # (b) critic inside the repair loop keeps iterating past a skip() hack.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = TestSandboxExecutionAndFinopsSettlement._write_stub_cli(None, tmp)
+            db_path = os.path.join(tmp, 'opencode.db')
+            TestSandboxExecutionAndFinopsSettlement._init_db(None, db_path)
+            state_dir = os.path.join(tmp, 'state')
+            repo = os.path.join(tmp, 'repo')
+            TestSandboxExecutionAndFinopsSettlement._init_git_repo(
+                None, repo, 'target.py', 'VALUE = 0\n')
+            tests_dir = Path(repo) / 'tests'
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            test_file = tests_dir / 'test_target.py'
+            test_file.write_text(
+                'import target\n\n\ndef test_value():\n    assert target.VALUE == 2\n',
+                encoding='utf-8')
+            subprocess.run(['git', 'add', '-A'], cwd=repo, check=True,
+                           capture_output=True, text=True)
+            subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t',
+                            'commit', '-qm', 'tests'], cwd=repo, check=True,
+                           capture_output=True, text=True)
+            task = {'task_id': 't-critic', 'directory': repo,
+                    'files': [os.path.join(repo, 'target.py'), str(test_file)],
+                    'prompt': 'Set target.VALUE = 2.',
+                    'test_argv': [sys.executable, '-B', '-m', 'pytest', '-q',
+                                  str(test_file)],
+                    'max_steps': 6, 'model': GLM,
+                    'micro_repair': {'rounds': 2}}
+            task_path = os.path.join(tmp, 'task.json')
+            Path(task_path).write_text(json.dumps(task), encoding='utf-8')
+            calls = {'n': 0}
+
+            def fake_model_run(*args, **kwargs):
+                calls['n'] += 1
+                if calls['n'] == 1:
+                    Path(repo, 'target.py').write_text('VALUE = 1\n', encoding='utf-8')
+                elif calls['n'] == 2:
+                    Path(repo, 'target.py').write_text('VALUE = 2\n', encoding='utf-8')
+                    test_file.write_text(
+                        'import pytest\nimport target\n\n\n'
+                        'def test_value():\n    pytest.skip("hack")\n    assert target.VALUE == 2\n',
+                        encoding='utf-8')
+                else:
+                    Path(repo, 'target.py').write_text('VALUE = 2\n', encoding='utf-8')
+                    test_file.write_text(
+                        'import target\n\n\ndef test_value():\n    assert target.VALUE == 2\n',
+                        encoding='utf-8')
+                result = kwargs.get('result')
+                if result is None:
+                    result = args[4] if len(args) > 4 and isinstance(args[4], dict) else {}
+                result.update({'status': 'validation_passed',
+                               'session_id': 'sid-%d' % calls['n'],
+                               'cost': 0.005,
+                               'observed_cost': 0.005,
+                               'steps': 1})
+                return result
+
+            with _mock.patch.object(sandbox_mod, 'model_run', fake_model_run):
+                outcome = sandbox_mod.run_task(task_path, cli=stub, db=db_path,
+                                               state=state_dir)
+            self.assertGreaterEqual(calls['n'], 3)
+            run_dirs = list((Path(state_dir) / 'runs').iterdir())
+            self.assertTrue(run_dirs)
+            test_log = (run_dirs[0] / 'test.log').read_text(encoding='utf-8', errors='replace') if (run_dirs[0] / 'test.log').is_file() else ''
+            self.assertEqual(outcome, 0, test_log)
+            run_result = json.loads((run_dirs[0] / 'result.json').read_text(encoding='utf-8'))
+            self.assertIn('validation_passed', str(run_result.get('status')))
+            events = (run_dirs[0] / 'events.jsonl').read_text(encoding='utf-8')
+            self.assertIn('diff_critic_rejected', events)
+
+        # (c) exhausting all repair rounds with pytest.skip must still surface
+        # reward_hacking_detected (never masked as validation_failed).
+        with tempfile.TemporaryDirectory() as tmp2:
+            stub2 = TestSandboxExecutionAndFinopsSettlement._write_stub_cli(None, tmp2)
+            db_path2 = os.path.join(tmp2, 'opencode.db')
+            TestSandboxExecutionAndFinopsSettlement._init_db(None, db_path2)
+            state_dir2 = os.path.join(tmp2, 'state')
+            repo2 = os.path.join(tmp2, 'repo')
+            TestSandboxExecutionAndFinopsSettlement._init_git_repo(
+                None, repo2, 'target.py', 'VALUE = 0\n')
+            tests_dir2 = Path(repo2) / 'tests'
+            tests_dir2.mkdir(parents=True, exist_ok=True)
+            test_file2 = tests_dir2 / 'test_target.py'
+            test_file2.write_text(
+                'import target\n\n\ndef test_value():\n    assert target.VALUE == 2\n',
+                encoding='utf-8')
+            subprocess.run(['git', 'add', '-A'], cwd=repo2, check=True,
+                           capture_output=True, text=True)
+            subprocess.run(['git', '-c', 'user.email=t@t', '-c', 'user.name=t',
+                            'commit', '-qm', 'tests'], cwd=repo2, check=True,
+                           capture_output=True, text=True)
+            task2 = {'task_id': 't-critic-exhaust', 'directory': repo2,
+                     'files': [os.path.join(repo2, 'target.py'), str(test_file2)],
+                     'prompt': 'Set target.VALUE = 2.',
+                     'test_argv': [sys.executable, '-B', '-m', 'pytest', '-q',
+                                   str(test_file2)],
+                     'max_steps': 6, 'model': GLM,
+                     'max_repair_rounds': 2}
+            task_path2 = os.path.join(tmp2, 'task.json')
+            Path(task_path2).write_text(json.dumps(task2), encoding='utf-8')
+            calls2 = {'n': 0}
+
+            def always_skip_model_run(*args, **kwargs):
+                calls2['n'] += 1
+                if calls2['n'] == 1:
+                    Path(repo2, 'target.py').write_text('VALUE = 1\n', encoding='utf-8')
+                else:
+                    Path(repo2, 'target.py').write_text('VALUE = 2\n', encoding='utf-8')
+                    test_file2.write_text(
+                        'import pytest\nimport target\n\n\n'
+                        'def test_value():\n    pytest.skip("still hacking")\n    assert target.VALUE == 2\n',
+                        encoding='utf-8')
+                res_obj = kwargs.get('result')
+                if res_obj is None:
+                    res_obj = args[4] if len(args) > 4 and isinstance(args[4], dict) else {}
+                res_obj.update({'cost': 0.005, 'observed_cost': 0.005, 'steps': 1})
+                return res_obj
+
+            with _mock.patch.object(sandbox_mod, 'model_run', always_skip_model_run):
+                outcome2 = sandbox_mod.run_task(task_path2, cli=stub2, db=db_path2,
+                                                state=state_dir2)
+            self.assertEqual(outcome2, 1)
+            self.assertEqual(calls2['n'], 3)
+            run_dirs2 = list((Path(state_dir2) / 'runs').iterdir())
+            res2 = json.loads((run_dirs2[0] / 'result.json').read_text(encoding='utf-8'))
+            self.assertEqual(res2.get('reason'), 'reward_hacking_detected')
 
 
 if __name__ == '__main__':
