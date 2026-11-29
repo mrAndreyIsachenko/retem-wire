@@ -481,7 +481,9 @@ def _parse_paths(raw: str | None) -> tuple[str, ...]:
 
 def _run_pod_preflight(args: argparse.Namespace) -> int:
     pod = _pod_module()
-    return pod.preflight(args.host, args.workdir, min_free_vram_mib=args.min_free_vram_mib)
+    return pod.preflight(args.host, args.workdir,
+                         min_free_vram_mib=args.min_free_vram_mib,
+                         min_free_ram_mib=args.min_free_ram_mib)
 
 
 def _run_pod_sync(args: argparse.Namespace) -> int:
@@ -512,6 +514,8 @@ def _run_pod_launch(args: argparse.Namespace) -> int:
         stagger_vram_mib=args.stagger_vram_mib,
         on_checkpoint=args.on_checkpoint,
         max_retries=args.max_retries,
+        stall_timeout_sec=args.stall_timeout_sec,
+        grace_on_error_sec=args.grace_on_error_sec,
     )
 
 
@@ -523,6 +527,12 @@ def _run_pod_wait(args: argparse.Namespace) -> int:
         max_wait_sec=args.max_wait_sec,
         poll_interval_sec=args.poll_interval_sec,
         local_dir=args.local_dir,
+        max_idle_gpu_sec=args.max_idle_gpu_sec,
+        min_gpu_util=args.min_gpu_util,
+        session=args.session,
+        stop_sync_daemon=args.stop_sync_daemon,
+        abort_on_timeout=args.abort_on_timeout,
+        on_finish_cmd=args.on_finish_cmd,
     )
 
 
@@ -924,6 +934,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--min-free-vram-mib", type=int, default=6144,
         help="minimum free VRAM per GPU in MiB (default: %(default)s)",
     )
+    pod_preflight.add_argument(
+        "--min-free-ram-mib", type=int, default=8192,
+        help="minimum MemAvailable system RAM in MiB (default: %(default)s)",
+    )
     pod_preflight.set_defaults(handler=_run_pod_preflight)
 
     pod_sync = pod_sub.add_parser("sync", help="rsync results/releases from the pod")
@@ -962,6 +976,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="worker retries before marking ERROR (default: %(default)s)",
     )
     pod_launch.add_argument(
+        "--stall-timeout-sec", type=int, default=1200,
+        help="kill worker when no log progress and GPU util < 2%% for this "
+             "long; 0 disables (default: %(default)s)",
+    )
+    pod_launch.add_argument(
+        "--grace-on-error-sec", type=int, default=0,
+        help="on deterministic fast-fail, publish LEASE_GRACE with "
+             "grace_until and sleep this long before ERROR "
+             "(default: %(default)s)",
+    )
+    pod_launch.add_argument(
         "worker_cmd", nargs="*", metavar="worker_cmd",
         help="worker command to run on the pod (after --)",
     )
@@ -980,7 +1005,31 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     pod_wait.add_argument(
         "--local-dir", default=None,
-        help="sync destination triggered on CHECKPOINT/DONE/ERROR",
+        help="sync destination triggered on RETRYING/DONE/ERROR",
+    )
+    pod_wait.add_argument(
+        "--max-idle-gpu-sec", type=int, default=0,
+        help="abort with STALLED after GPU idle >= this many seconds with no log growth (0 disables)",
+    )
+    pod_wait.add_argument(
+        "--min-gpu-util", type=int, default=5,
+        help="GPU utilization %% at or below which a poll counts as idle (default: %(default)s)",
+    )
+    pod_wait.add_argument(
+        "--session", default=None,
+        help="remote tmux session name to kill on idle-stall or --abort-on-timeout",
+    )
+    pod_wait.add_argument(
+        "--stop-sync-daemon", action="store_true",
+        help="stop the local pod sync daemon on terminal exit instead of one-shot sync",
+    )
+    pod_wait.add_argument(
+        "--abort-on-timeout", action="store_true",
+        help="kill remote session and return 1 on --max-wait-sec instead of exit 124",
+    )
+    pod_wait.add_argument(
+        "--on-finish-cmd", default=None,
+        help="local shell command executed on terminal exit (HARNESS_POD_* env vars)",
     )
     pod_wait.set_defaults(handler=_run_pod_wait)
 

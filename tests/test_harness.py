@@ -8536,7 +8536,7 @@ class TestPodCLI(unittest.TestCase):
         import harness.pod as pod_mod
         self.pod = pod_mod
 
-    def _fake_ssh(self, free_mib='7000', hf='present'):
+    def _fake_ssh(self, free_mib='7000', hf='present', mem_kib='16777216'):
         from types import SimpleNamespace
 
         def fake(host, command, **kwargs):
@@ -8544,6 +8544,8 @@ class TestPodCLI(unittest.TestCase):
                 return SimpleNamespace(stdout=f'0, A100, 81920, {free_mib}, 0\n')
             if 'df -BG' in command:
                 return SimpleNamespace(stdout='1G-blocks Used Avail\n100G 10G 90G')
+            if 'MemAvailable' in command:
+                return SimpleNamespace(stdout=mem_kib + '\n')
             return SimpleNamespace(stdout=hf + '\n')
 
         return fake
@@ -8568,6 +8570,13 @@ class TestPodCLI(unittest.TestCase):
             with patch.object(self.pod, '_ssh', side_effect=self._fake_ssh('7000', hf='missing')):
                 rc = self.pod.preflight('u@h', '/w')
         self.assertEqual(rc, 1)
+
+        # MemAvailable below min_free_ram_mib must fail preflight.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            with patch.object(self.pod, '_ssh', side_effect=self._fake_ssh('7000', mem_kib='1048576')):
+                rc = self.pod.preflight('u@h', '/w', min_free_ram_mib=8192)
+        self.assertEqual(rc, 1)
+        self.assertIn('BELOW_MIN(8192)', out.getvalue())
 
     def test_pod_sync_daemon_idempotent_when_pid_alive(self):
         from unittest.mock import patch
@@ -8624,20 +8633,74 @@ class TestPodCLI(unittest.TestCase):
         self.assertIn('tmux new-session -d -s', joined)
         for needle in ('UV_NO_SYNC=1', 'SKIP_UV_SYNC=1', 'VLLM::EngineCore',
                        'Available KV cache memory', '8000', 'echo checkpointed',
-                       'results/.pod_status.json', 'RUNNING', 'CHECKPOINT',
-                       'DONE', 'ERROR', 'retries'):
+                       'results/.pod_status.json', 'RUNNING', 'RETRYING',
+                       'DONE', 'ERROR', 'retries', 'setsid', 'stall',
+                       'STALL DETECTED', '1200'):
             self.assertIn(needle, joined)
+
+    def test_pod_supervisor_script_fast_fail_and_stall_config(self):
+        script = self.pod.build_supervisor_script(
+            '/work', ['python', 'train.py'], stall_timeout_sec=900,
+            grace_on_error_sec=30, max_retries=2,
+        )
+        # Deterministic exit codes (2 = usage, 78 = EX_CONFIG) must not retry.
+        self.assertIn('2|78', script)
+        self.assertIn('terminal_error', script)
+        self.assertIn('LEASE_GRACE', script)
+        self.assertIn('900', script)
+        self.assertIn('30', script)
+        self.assertIn('setsid', script)
+        self.assertIn('STALL DETECTED', script)
+        self.assertIn('kill -TERM -"$WORKER_PID"', script)
+        self.assertIn('kill -KILL -"$WORKER_PID"', script)
+        self.assertIn('results/.pod_status.json.tmp', script)
 
     def test_pod_launch_rejects_empty_worker_cmd(self):
         with contextlib.redirect_stdout(io.StringIO()):
             rc = self.pod.launch('u@h', '/work', 's', [])
         self.assertEqual(rc, 1)
 
-    def test_pod_wait_done_and_checkpoint_trigger_single_sync(self):
+    def test_pod_wait_done_triggers_single_final_sync(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
-        for status in ('DONE', 'CHECKPOINT'):
+        with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(
+                self.pod, '_ssh',
+                return_value=SimpleNamespace(stdout=json.dumps({'status': 'DONE'})),
+            ), patch.object(self.pod, 'sync_pods', return_value=0) as sync, \
+                    patch.object(self.pod.time, 'sleep'):
+                rc = self.pod.wait('u@h', '/work', max_wait_sec=5, local_dir='/local')
+        self.assertEqual(rc, 0)
+        sync.assert_called_once_with(
+            'u@h', '/work', '/local', ('results', 'releases'), once=True,
+        )
+
+    def test_pod_wait_retrying_is_non_terminal_and_syncs_once(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        side_effects = [
+            SimpleNamespace(stdout=json.dumps({'status': 'RETRYING'})),
+            SimpleNamespace(stdout=json.dumps({'status': 'RETRYING'})),
+            SimpleNamespace(stdout=json.dumps({'status': 'DONE'})),
+        ]
+        with contextlib.redirect_stdout(io.StringIO()):
+            with patch.object(self.pod, '_ssh', side_effect=side_effects), \
+                    patch.object(self.pod, 'sync_pods', return_value=0) as sync, \
+                    patch.object(self.pod.time, 'sleep'), \
+                    patch.object(self.pod.time, 'monotonic', return_value=0.0):
+                rc = self.pod.wait('u@h', '/work', max_wait_sec=5, local_dir='/local')
+        self.assertEqual(rc, 0)
+        # One opportunistic sync on entering RETRYING + one final DONE sync.
+        self.assertEqual(sync.call_count, 2)
+        self.assertTrue(all(call.kwargs.get('once') for call in sync.call_args_list))
+
+    def test_pod_wait_error_returns_one(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        for status in ('ERROR', 'LEASE_GRACE'):
             with contextlib.redirect_stdout(io.StringIO()):
                 with patch.object(
                     self.pod, '_ssh',
@@ -8645,26 +8708,10 @@ class TestPodCLI(unittest.TestCase):
                 ), patch.object(self.pod, 'sync_pods', return_value=0) as sync, \
                         patch.object(self.pod.time, 'sleep'):
                     rc = self.pod.wait('u@h', '/work', max_wait_sec=5, local_dir='/local')
-            self.assertEqual(rc, 0)
-            sync.assert_called_once_with(
-                'u@h', '/work', '/local', ('results', 'releases'), once=True,
-            )
+            self.assertEqual(rc, 1)
+            sync.assert_called_once()
 
-    def test_pod_wait_error_returns_one(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        with contextlib.redirect_stdout(io.StringIO()):
-            with patch.object(
-                self.pod, '_ssh',
-                return_value=SimpleNamespace(stdout=json.dumps({'status': 'ERROR'})),
-            ), patch.object(self.pod, 'sync_pods', return_value=0) as sync, \
-                    patch.object(self.pod.time, 'sleep'):
-                rc = self.pod.wait('u@h', '/work', max_wait_sec=5, local_dir='/local')
-        self.assertEqual(rc, 1)
-        sync.assert_called_once()
-
-    def test_pod_wait_running_times_out_zero(self):
+    def test_pod_wait_running_times_out_with_wait_timeout_exit(self):
         from types import SimpleNamespace
         from unittest.mock import patch
 
@@ -8676,10 +8723,11 @@ class TestPodCLI(unittest.TestCase):
                     patch.object(self.pod.time, 'sleep'), \
                     patch.object(self.pod.time, 'monotonic', side_effect=[0.0, 1.0, 10.0]):
                 rc = self.pod.wait('u@h', '/work', max_wait_sec=5, local_dir='/local')
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, self.pod.EXIT_WAIT_TIMEOUT)
+        self.assertEqual(rc, 124)
         sync.assert_not_called()
 
-    def test_pod_wait_exits_fast_when_vm_stops_and_ssh_unreachable(self):
+    def test_pod_wait_exits_host_stopped_when_vm_unreachable(self):
         import subprocess
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -8699,10 +8747,36 @@ class TestPodCLI(unittest.TestCase):
                     'u@h', '/work', max_wait_sec=36000, local_dir='/nonexistent',
                     max_unreachable_polls=3,
                 )
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, self.pod.EXIT_HOST_STOPPED)
+        self.assertEqual(rc, 125)
         self.assertEqual(ssh_mock.call_count, 4)
         self.assertIn('unreachable (3 consecutive SSH failures; VM stopped)', out.getvalue())
         sync.assert_not_called()
+
+    def test_pod_wait_unreachable_uses_local_terminal_status(self):
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        for local_status, expected in (('DONE', 0), ('ERROR', 1), ('LEASE_GRACE', 1)):
+            with tempfile.TemporaryDirectory() as tmp:
+                status_path = Path(tmp) / self.pod.STATUS_FILE
+                status_path.parent.mkdir(parents=True, exist_ok=True)
+                status_path.write_text(json.dumps({'status': local_status}), encoding='utf-8')
+                ssh_side_effects = [
+                    SimpleNamespace(stdout=json.dumps({'status': 'RUNNING'}), returncode=0),
+                    subprocess.TimeoutExpired(cmd=['ssh'], timeout=15),
+                ]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with patch.object(self.pod, '_ssh', side_effect=ssh_side_effects), \
+                            patch.object(self.pod, 'sync_pods') as sync, \
+                            patch.object(self.pod.time, 'sleep'):
+                        rc = self.pod.wait(
+                            'u@h', '/work', max_wait_sec=36000, local_dir=tmp,
+                            max_unreachable_polls=1,
+                        )
+                self.assertEqual(rc, expected)
+                sync.assert_not_called()
 
     def test_pod_wait_streams_live_gpu_and_tail_heartbeats(self):
         from types import SimpleNamespace
@@ -8751,7 +8825,8 @@ class TestPodCLI(unittest.TestCase):
         with patch.object(self.pod, 'preflight', return_value=0) as pf:
             rc = harness_cli.main(['pod', 'preflight', '--host', 'u@h', '--workdir', '/w'])
         self.assertEqual(rc, 0)
-        pf.assert_called_once_with('u@h', '/w', min_free_vram_mib=6144)
+        pf.assert_called_once_with('u@h', '/w', min_free_vram_mib=6144,
+                                   min_free_ram_mib=8192)
 
     def test_cli_pod_sync_and_launch_dispatch(self):
         from unittest.mock import patch
@@ -8773,6 +8848,8 @@ class TestPodCLI(unittest.TestCase):
             ])
         self.assertEqual(rc, 0)
         self.assertEqual(launch.call_args.args, ('u@h', '/w', 's', ['python', 'run.py']))
+        self.assertEqual(launch.call_args.kwargs.get('stall_timeout_sec'), 1200)
+        self.assertEqual(launch.call_args.kwargs.get('grace_on_error_sec'), 0)
 
 
 import base64

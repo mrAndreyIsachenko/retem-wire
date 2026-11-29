@@ -19,7 +19,76 @@ import time
 
 from .herdr import report_herdr_task
 
-__all__ = ["SSH_OPTS", "preflight", "sync_pods", "launch", "wait", "logs"]
+__all__ = [
+    "SSH_OPTS", "EXIT_WAIT_TIMEOUT", "EXIT_HOST_STOPPED",
+    "DETERMINISTIC_EXIT_CODES", "preflight", "sync_pods", "launch", "wait",
+    "logs", "_parse_max_gpu_util", "_abort_remote_session", "_run_finish_hook",
+]
+
+# Exit-code contract for ``pod wait`` (Nebius Pod Lifecycle v2):
+# 0 = DONE, 1 = ERROR/LEASE_GRACE/STALLED, 124 = wait timeout (VM kept alive),
+# 125 = host stopped/unreachable (candidate for Spot-preemption recovery).
+EXIT_WAIT_TIMEOUT = 124
+EXIT_HOST_STOPPED = 125
+# Worker exit codes that must never be retried (argparse usage / EX_CONFIG).
+DETERMINISTIC_EXIT_CODES = (2, 78)
+
+
+def _parse_max_gpu_util(gpu_meta: str) -> int | None:
+    """Return max GPU utilization (%) across ``nvidia-smi`` rows, or ``None``."""
+    values: list[int] = []
+    for row in (gpu_meta or "").split(";"):
+        row = row.strip()
+        if not row:
+            continue
+        first = row.split(",")[0].strip()
+        try:
+            value = int(first)
+        except ValueError:
+            continue
+        if 0 <= value <= 100:
+            values.append(value)
+    return max(values) if values else None
+
+
+def _abort_remote_session(host: str, workdir: str, *, session: str | None = None,
+                          status_label: str = "STALLED") -> None:
+    """Best-effort remote cleanup: kill tmux session (if named) and mark status."""
+    wdir_q = shlex.quote(workdir)
+    status_q = shlex.quote(STATUS_FILE)
+    parts = [f"cd {wdir_q} 2>/dev/null || true"]
+    if session:
+        parts.append(f"tmux kill-session -t {shlex.quote(session)} 2>/dev/null || true")
+    parts.append(
+        f'printf \'{{"status": "{status_label}", "updated_at": "%s"}}\\n\' '
+        f'"$(date -u +%FT%TZ)" > {status_q}.tmp && mv -f {status_q}.tmp {status_q}'
+    )
+    try:
+        _ssh(host, " && ".join(parts), check=False, timeout=15)
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
+        pass
+
+
+def _run_finish_hook(cmd: str | None, *, host: str, workdir: str,
+                     final_status: str, exit_code: int) -> int:
+    """Execute ``cmd`` locally on terminal exit with ``HARNESS_POD_*`` env vars."""
+    if not cmd or final_status in ("RETRYING", "CHECKPOINT"):
+        return 0
+    env = {
+        **os.environ,
+        "HARNESS_POD_HOST": host,
+        "HARNESS_POD_WORKDIR": workdir,
+        "HARNESS_POD_FINAL_STATUS": final_status,
+        "HARNESS_POD_EXIT_CODE": str(exit_code),
+    }
+    try:
+        proc = subprocess.run(["/bin/sh", "-c", cmd], env=env, check=False, timeout=300)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        print(f"pod wait: finish hook failed: {exc}", flush=True)
+        return 1
+    print(f"pod wait: finish hook exited with rc={proc.returncode} "
+          f"(final_status={final_status})", flush=True)
+    return proc.returncode
 
 SSH_OPTS = (
     "-o", "ConnectTimeout=10",
@@ -49,7 +118,8 @@ def _ssh(host: str, command: str, *, check: bool = True,
     )
 
 
-def preflight(host: str, workdir: str, min_free_vram_mib: int = 6144) -> int:
+def preflight(host: str, workdir: str, min_free_vram_mib: int = 6144,
+              min_free_ram_mib: int = 8192) -> int:
     """Check GPUs, free disk and HF_TOKEN on ``host``; return 0 iff all pass."""
     ok = True
     try:
@@ -88,6 +158,23 @@ def preflight(host: str, workdir: str, min_free_vram_mib: int = 6144) -> int:
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IndexError) as exc:
         ok = False
         print(f"disk[{workdir}]: df failed: {exc}")
+
+    # System RAM headroom (MemAvailable from /proc/meminfo, in MiB).
+    try:
+        mem_kib = _ssh(
+            host, "awk '/^MemAvailable:/ {print $2}' /proc/meminfo",
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        mem_kib = ""
+    if mem_kib:
+        try:
+            free_ram_mib = int(mem_kib) // 1024
+            ram_good = free_ram_mib >= min_free_ram_mib
+            ok = ok and ram_good
+            print(f"ram: MemAvailable={free_ram_mib}MiB "
+                  f"{'OK' if ram_good else 'BELOW_MIN(' + str(min_free_ram_mib) + ')'}")
+        except ValueError:
+            print("ram: MemAvailable unavailable (malformed /proc/meminfo)")
 
     env_probe = (
         "test -f {d}/.env && grep -q '^HF_TOKEN=' {d}/.env && echo present || echo missing"
@@ -234,11 +321,21 @@ def _free_vram_mib(host: str) -> int | None:
 def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
                             stagger_vram_mib: int = 6144,
                             on_checkpoint: str | None = None,
-                            max_retries: int = 2) -> str:
-    """Render the remote bash supervisor used by :func:`launch`."""
+                            max_retries: int = 2,
+                            stall_timeout_sec: int = 1200,
+                            grace_on_error_sec: int = 0) -> str:
+    """Render the remote bash supervisor used by :func:`launch`.
+
+    The supervisor owns ``results/.pod_status.json`` (atomic ``tmp`` + ``mv``
+    writes), runs the worker in its own ``setsid`` process group so retries
+    and stall kills take the whole tree down, and implements the v2 lease
+    lifecycle: ``RUNNING`` -> ``RETRYING`` (non-terminal) / ``DONE`` /
+    ``ERROR`` / ``LEASE_GRACE``.
+    """
     worker = " ".join(shlex.quote(part) for part in worker_cmd)
     marker_re = "|".join(ENGINE_MARKERS)
     checkpoint_hook = on_checkpoint or "true"
+    max_attempts = max_retries + 1
     return f"""cd {shlex.quote(workdir)} || exit 1
 export PYTHONUNBUFFERED=1 UV_NO_SYNC=1 SKIP_UV_SYNC=1
 mkdir -p results results/logs
@@ -246,7 +343,46 @@ if [ -s results/worker.log ]; then
   cp -f results/worker.log "results/logs/worker_$(date -u +%Y%m%dT%H%M%SZ).log" 2>/dev/null || true
 fi
 : > results/worker.log
-status() {{ printf '{{"status": "%s", "updated_at": "%s"}}\\n' "$1" "$(date -u +%FT%TZ)" > {STATUS_FILE}; }}
+rm -f results/.pod_stop_reason.json
+STARTED_AT=$(date -u +%FT%TZ)
+SUPERVISOR_PID=$$
+MAX_ATTEMPTS={max_attempts}
+ATTEMPT=1
+WORKER_PID=""
+WORKER_PGID=""
+LAST_EXIT_CODE=null
+GRACE_UNTIL=null
+LAST_PROGRESS_EPOCH=$(date +%s)
+LAST_PROGRESS_AT="$STARTED_AT"
+LAST_BYTES=0
+log_size() {{
+  local live s2
+  live=$(ls -t results/external_evals/*/raw/*/lm_eval_live.log results/external_evals/*/raw/*/*/lm_eval_live.log 2>/dev/null | head -1)
+  s2=0
+  if [ -n "$live" ]; then s2=$(stat -c %s "$live" 2>/dev/null || echo 0); fi
+  echo $(( $(stat -c %s results/worker.log 2>/dev/null || echo 0) + s2 ))
+}}
+emit() {{
+  local now
+  now=$(date -u +%FT%TZ)
+  printf '{{"status": "%s", "attempt": %s, "max_attempts": %s, "supervisor_pid": %s, "worker_pgid": %s, "started_at": "%s", "updated_at": "%s", "log_bytes": %s, "last_progress_at": "%s", "last_exit_code": %s, "grace_until": %s}}\\n' \\
+    "$1" "${{ATTEMPT:-1}}" "$MAX_ATTEMPTS" "$SUPERVISOR_PID" \\
+    "${{WORKER_PGID:-null}}" "$STARTED_AT" "$now" "$(log_size)" \\
+    "${{LAST_PROGRESS_AT:-$now}}" "${{LAST_EXIT_CODE:-null}}" \\
+    "${{GRACE_UNTIL:-null}}" \\
+    > {STATUS_FILE}.tmp 2>/dev/null && mv -f {STATUS_FILE}.tmp {STATUS_FILE}
+}}
+terminal_error() {{
+  if [ "{grace_on_error_sec}" -gt 0 ] 2>/dev/null; then
+    local gts
+    gts=$(date -u -d "+{grace_on_error_sec} seconds" +%FT%TZ 2>/dev/null || date -u +%FT%TZ)
+    GRACE_UNTIL="\\"$gts\\""
+    emit LEASE_GRACE
+    sleep {grace_on_error_sec}
+    GRACE_UNTIL=null
+  fi
+  emit ERROR
+}}
 # Staggered start: wait until a peer engine has sized its KV cache or free VRAM
 # is high enough for this worker.
 i=0
@@ -260,15 +396,69 @@ while [ $i -lt 60 ]; do
 done
 retries=0
 while true; do
-  status RUNNING
-  printf '\\n[supervisor] === attempt %d/%d START %s ===\\n' "$((retries + 1))" "$(( {max_retries} + 1 ))" "$(date -u +%FT%TZ)" >> results/worker.log
-  {worker} >> results/worker.log 2>&1
-  rc=$?
-  printf '\\n[supervisor] === attempt %d exit_code=%d %s ===\\n' "$((retries + 1))" "$rc" "$(date -u +%FT%TZ)" >> results/worker.log
-  if [ $rc -eq 0 ]; then status DONE; break; fi
+  ATTEMPT=$((retries + 1))
+  LAST_PROGRESS_EPOCH=$(date +%s)
+  LAST_PROGRESS_AT=$(date -u +%FT%TZ)
+  LAST_BYTES=0
+  emit RUNNING
+  printf '\\n[supervisor] === attempt %d/%d START %s ===\\n' "$ATTEMPT" "$MAX_ATTEMPTS" "$(date -u +%FT%TZ)" >> results/worker.log
+  setsid {worker} >> results/worker.log 2>&1 &
+  WORKER_PID=$!
+  WORKER_PGID=$WORKER_PID
+  STALL_KILLED=0
+  # stall breaker: kill the whole worker process group when the log stops
+  # growing while every GPU is idle, then treat the attempt as rc=124.
+  while kill -0 "$WORKER_PID" 2>/dev/null; do
+    sleep 15
+    NEW_BYTES=$(log_size)
+    if [ "$NEW_BYTES" -gt "$LAST_BYTES" ]; then
+      LAST_BYTES=$NEW_BYTES
+      LAST_PROGRESS_EPOCH=$(date +%s)
+      LAST_PROGRESS_AT=$(date -u +%FT%TZ)
+    fi
+    if [ "{stall_timeout_sec}" -gt 0 ] 2>/dev/null; then
+      AGE=$(( $(date +%s) - LAST_PROGRESS_EPOCH ))
+      MAXUTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
+      MAXUTIL=${{MAXUTIL:-0}}
+      if [ "$AGE" -ge {stall_timeout_sec} ] && [ "$MAXUTIL" -lt 2 ]; then
+        {{
+          printf '\\n[supervisor] STALL DETECTED at %s (no log progress for %ds, gpu_util=%s%%)\\n' "$(date -u +%FT%TZ)" "$AGE" "$MAXUTIL"
+          ps -eo pid,pgid,stat,rss,pcpu,args
+          cat /proc/pressure/memory 2>/dev/null
+          cat /proc/pressure/io 2>/dev/null
+        }} >> results/worker.log 2>&1
+        kill -TERM -"$WORKER_PID" 2>/dev/null
+        sleep 2
+        kill -KILL -"$WORKER_PID" 2>/dev/null
+        STALL_KILLED=1
+        break
+      fi
+    fi
+    emit RUNNING
+  done
+  if [ "$STALL_KILLED" -eq 1 ]; then
+    RC=124
+  else
+    wait "$WORKER_PID" 2>/dev/null
+    RC=$?
+  fi
+  WORKER_PID=""
+  WORKER_PGID=""
+  LAST_EXIT_CODE=$RC
+  printf '\\n[supervisor] === attempt %d exit_code=%d %s ===\\n' "$ATTEMPT" "$RC" "$(date -u +%FT%TZ)" >> results/worker.log
+  if [ "$RC" -eq 0 ]; then
+    emit DONE
+    break
+  fi
+  case "$RC" in
+    {DETERMINISTIC_EXIT_CODES[0]}|{DETERMINISTIC_EXIT_CODES[1]}) terminal_error; break ;;
+  esac
   retries=$((retries + 1))
-  if [ $retries -gt {max_retries} ]; then status ERROR; break; fi
-  status CHECKPOINT
+  if [ "$retries" -gt {max_retries} ]; then
+    terminal_error
+    break
+  fi
+  emit RETRYING
   {checkpoint_hook}
   sleep 5
 done
@@ -277,7 +467,8 @@ done
 
 def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
            stagger_vram_mib: int = 6144, on_checkpoint: str | None = None,
-           max_retries: int = 2) -> int:
+           max_retries: int = 2, stall_timeout_sec: int = 1200,
+           grace_on_error_sec: int = 0) -> int:
     """Launch a supervised worker in tmux on the pod with VRAM stagger gating."""
     if not worker_cmd:
         print("pod launch: empty worker command")
@@ -293,6 +484,8 @@ def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
         stagger_vram_mib=stagger_vram_mib,
         on_checkpoint=on_checkpoint,
         max_retries=max_retries,
+        stall_timeout_sec=stall_timeout_sec,
+        grace_on_error_sec=grace_on_error_sec,
     )
     quoted_session = shlex.quote(session)
     launch_cmd = (
@@ -345,19 +538,43 @@ def logs(host: str, workdir: str, *, lines: int = 60, follow: bool = False) -> i
 def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
          poll_interval_sec: int = 15, local_dir: str | None = None,
          paths: tuple[str, ...] = ("results", "releases"),
-         max_unreachable_polls: int = 4) -> int:
-    """Blocking status monitor; returns 0 unless the run ends in ERROR.
+         max_unreachable_polls: int = 4, max_idle_gpu_sec: int = 0,
+         min_gpu_util: int = 5, session: str | None = None,
+         stop_sync_daemon: bool = False, abort_on_timeout: bool = False,
+         on_finish_cmd: str | None = None) -> int:
+    """Blocking status monitor for a launched run (Nebius lifecycle v2).
 
-    Exits early if the remote VM stops/shuts down (``max_unreachable_polls``
-    consecutive SSH transport failures with returncode 255 or timeout) so
-    callers never hang for hours pinging a stopped instance.
+    Exit codes: 0 = DONE, 1 = ERROR / LEASE_GRACE / STALLED (or timeout when
+    ``abort_on_timeout=True``), ``EXIT_WAIT_TIMEOUT`` (124) on poll timeout,
+    ``EXIT_HOST_STOPPED`` (125) when the VM becomes unreachable while still
+    RUNNING. ``RETRYING`` (and legacy ``CHECKPOINT``) are non-terminal: an
+    opportunistic ``sync_pods(..., once=True)`` fires once per transition into
+    RETRYING, then waiting continues.
+
+    When ``max_idle_gpu_sec > 0``, sustained GPU idleness (``max_gpu_util <=
+    min_gpu_util`` with no ``log_bytes`` growth across >= 2 polls reaching
+    ``max_idle_gpu_sec``) aborts the remote session as ``STALLED``.
     """
     deadline = time.monotonic() + max_wait_sec
+
+    def _finalize(final_status: str, exit_code: int, *, do_sync: bool) -> int:
+        if local_dir and stop_sync_daemon and final_status not in ("RETRYING", "CHECKPOINT", "HOST_STOPPED"):
+            sync_pods(host, workdir, local_dir, paths, stop=True)
+        elif local_dir and do_sync:
+            sync_pods(host, workdir, local_dir, paths, once=True)
+        if on_finish_cmd:
+            _run_finish_hook(on_finish_cmd, host=host, workdir=workdir,
+                             final_status=final_status, exit_code=exit_code)
+        return exit_code
+
     last_status = None
     last_tail_sig = ""
     poll_idx = 0
     printed = 0
     unreachable_streak = 0
+    retry_sync_done = False
+    idle_gpu_polls = 0
+    last_log_bytes: int | None = None
     wdir_q = shlex.quote(workdir)
     probe_cmd = (
         f"cat {wdir_q}/{STATUS_FILE} 2>/dev/null; "
@@ -405,26 +622,42 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
                             local_status = json.loads(fh.read()).get("status")
                     except (OSError, ValueError, AttributeError):
                         local_status = None
-                final = local_status if local_status in ("DONE", "ERROR", "CHECKPOINT") else "HOST_STOPPED"
+                if local_status == "DONE":
+                    final = "DONE"
+                elif local_status in ("ERROR", "LEASE_GRACE", "STALLED"):
+                    final = local_status
+                else:
+                    final = "HOST_STOPPED"
                 print(f"pod wait: host {host} unreachable ({unreachable_streak} consecutive "
                       f"SSH failures; VM stopped) — exiting with status={final}", flush=True)
                 try:
                     report_herdr_task(
                         f'pod:{host}',
-                        'error' if final == 'ERROR' else 'done',
+                        'error' if final in ('ERROR', 'LEASE_GRACE', 'STALLED') else 'done',
                         phase=f'pod {final}',
-                        reason='pod_error' if final == 'ERROR' else None,
+                        reason='pod_error' if final in ('ERROR', 'LEASE_GRACE', 'STALLED') else None,
                     )
                 except Exception:
                     pass
-                return 1 if final == "ERROR" else 0
+                if final == "DONE":
+                    rc = 0
+                elif final in ("ERROR", "LEASE_GRACE", "STALLED"):
+                    rc = 1
+                else:
+                    rc = EXIT_HOST_STOPPED
+                return _finalize(final, rc, do_sync=False)
         else:
             unreachable_streak = 0
 
         status = None
+        cur_log_bytes: int | None = None
         if raw:
             try:
-                status = json.loads(raw).get("status")
+                parsed_status = json.loads(raw)
+                status = parsed_status.get("status")
+                raw_lb = parsed_status.get("log_bytes")
+                if isinstance(raw_lb, int):
+                    cur_log_bytes = raw_lb
             except (ValueError, AttributeError):
                 status = None
 
@@ -437,12 +670,13 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
                 printed += 1
             last_status = status
             last_tail_sig = live_tail
-            pod_state = {'RUNNING': 'working', 'DONE': 'done', 'CHECKPOINT': 'done',
-                         'ERROR': 'error'}.get(status or '', 'working')
+            pod_state = {'RUNNING': 'working', 'DONE': 'done', 'RETRYING': 'working',
+                         'CHECKPOINT': 'working', 'ERROR': 'error',
+                         'LEASE_GRACE': 'error', 'STALLED': 'error'}.get(status or '', 'working')
             try:
                 report_herdr_task(f'pod:{host}', pod_state,
                                   phase=f'pod {status or "UNKNOWN"}: {live_tail[:60]}'.rstrip(': '),
-                                  reason='pod_error' if status == 'ERROR' else None)
+                                  reason='pod_error' if status in ('ERROR', 'STALLED') else None)
             except Exception:
                 pass
         elif (gpu_meta or live_tail) and (live_tail != last_tail_sig or poll_idx % 4 == 0):
@@ -459,15 +693,67 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
                 except OSError:
                     pass
 
-        if status in ("CHECKPOINT", "DONE", "ERROR"):
+        # Client-side GPU idle stall breaker (protects against wedged remote
+        # supervisors or manual runs when GPU stays idle and logs stop growing).
+        if max_idle_gpu_sec > 0 and status in (None, "RUNNING"):
+            log_grew = (
+                cur_log_bytes is not None
+                and last_log_bytes is not None
+                and cur_log_bytes > last_log_bytes
+            )
+            if cur_log_bytes is not None:
+                last_log_bytes = cur_log_bytes
+            max_util = _parse_max_gpu_util(gpu_meta)
+            if log_grew:
+                idle_gpu_polls = 0
+            elif max_util is not None:
+                if max_util <= min_gpu_util:
+                    idle_gpu_polls += 1
+                    idle_elapsed = (idle_gpu_polls - 1) * max(1, poll_interval_sec)
+                    if idle_gpu_polls >= 2 and idle_elapsed >= max_idle_gpu_sec:
+                        print(f"pod wait: GPU idle stall detected (max_gpu_util={max_util}% <= "
+                              f"{min_gpu_util}% for {idle_elapsed}s across {idle_gpu_polls} "
+                              f"polls) — aborting", flush=True)
+                        _abort_remote_session(host, workdir, session=session,
+                                              status_label="STALLED")
+                        try:
+                            report_herdr_task(
+                                f"pod:{host}", "error",
+                                phase=f"pod STALLED: gpu_util={max_util}% for {idle_elapsed}s",
+                                reason="gpu_idle_stall",
+                            )
+                        except Exception:
+                            pass
+                        return _finalize("STALLED", 1, do_sync=True)
+                else:
+                    idle_gpu_polls = 0
+
+        # RETRYING (and legacy CHECKPOINT) is non-terminal: opportunistic
+        # sync once per transition into RETRYING, then keep waiting.
+        if status in ("RETRYING", "CHECKPOINT"):
+            idle_gpu_polls = 0
+            if not retry_sync_done:
+                retry_sync_done = True
+                if local_dir:
+                    sync_pods(host, workdir, local_dir, paths, once=True)
+        elif status is not None:
+            retry_sync_done = False
+
+        if status in ("DONE", "ERROR", "LEASE_GRACE", "STALLED"):
             if printed < 100:
                 print(f"pod wait: terminal status {status}", flush=True)
-            if local_dir:
-                sync_pods(host, workdir, local_dir, paths, once=True)
-            return 0 if status != "ERROR" else 1
+            return _finalize(status, 0 if status == "DONE" else 1, do_sync=True)
 
         if time.monotonic() >= deadline:
             print(f"pod wait: timeout after {max_wait_sec}s "
                   f"(last status={status or 'UNKNOWN'})", flush=True)
-            return 0 if status != "ERROR" else 1
+            if abort_on_timeout:
+                _abort_remote_session(host, workdir, session=session, status_label="TIMEOUT")
+                try:
+                    report_herdr_task(f"pod:{host}", "error", phase="pod TIMEOUT",
+                                      reason="pod_timeout")
+                except Exception:
+                    pass
+                return _finalize("TIMEOUT", 1, do_sync=True)
+            return _finalize("TIMEOUT", EXIT_WAIT_TIMEOUT, do_sync=False)
         time.sleep(max(1, poll_interval_sec))
