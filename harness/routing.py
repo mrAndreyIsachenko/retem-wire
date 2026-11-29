@@ -120,11 +120,10 @@ LATE_TURN_START = 3
 QUIET_LATE_TURN_REASONING_MAX_TOKENS = 1280
 ERROR_RECOVERY_REASONING_MAX_TOKENS = 2048
 ERROR_RECOVERY_MAX_TOKENS_CAP = 12288
-ERROR_SIGNAL_SUBSTRINGS = ('[AST PREFLIGHT ERROR', '[GUARD LOOP WARNING',
+ERROR_SIGNAL_SUBSTRINGS = ('[AST PREFLIGHT ERROR',
                            'Traceback (most recent call last)', 'SyntaxError',
                            'FAILED ', 'AssertionError',
                            'could not be parsed as JSON', '[HARNESS_EDIT_HINT',
-                           '[HARNESS PLATEAU GUARD',
                            '[COT INTEGRITY WARNING', '[SLOP GUARD WARNING')
 SMART_REASONING_MAX_TOKENS = 4096
 SMART_LATE_TURN_REASONING_MAX_TOKENS = 2560
@@ -267,6 +266,16 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
             healthy = [p for p in order if canonicalize_provider_slug(p) not in degraded]
             demoted = [p for p in order if canonicalize_provider_slug(p) in degraded]
             desired_provider['order'] = healthy + demoted
+        elif degraded:
+            # No explicit order (e.g. FP8 throughput sort): fold degraded
+            # providers into the ignore list so OpenRouter skips them.
+            ignored = [p for p in desired_provider.get('ignore') or [] if isinstance(p, str)]
+            ignored_slugs = {canonicalize_provider_slug(p) for p in ignored}
+            for p in sorted(degraded):
+                if p not in ignored_slugs:
+                    ignored.append(p)
+                    ignored_slugs.add(p)
+            desired_provider['ignore'] = ignored
         sticky = (canonicalize_provider_slug(sticky_provider)
                   if isinstance(sticky_provider, str) and sticky_provider.strip() else None)
         if sticky and sticky not in degraded:
@@ -393,6 +402,19 @@ def select_diff_critic_model(worker_model: str | None) -> str:
     return DEFAULT_DIFF_CRITIC_MODEL
 
 
+def _primary_provider_for_model(model: str | None) -> str | None:
+    """Return the model's preferred primary provider slug from routing prefs."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    m = model.strip()
+    canonical = m if m.startswith('openrouter/') else 'openrouter/' + m
+    prefs = MODEL_PROVIDER_PREFS.get(canonical)
+    if (isinstance(prefs, dict) and isinstance(prefs.get('order'), list)
+            and prefs['order']):
+        return canonicalize_provider_slug(prefs['order'][0])
+    return None
+
+
 class ProviderHealthStore:
     """Persistent TTL store for degraded providers and sticky provider pins.
 
@@ -517,6 +539,16 @@ class ProviderHealthStore:
             if any(p == provider and expiry > moment
                    for p, expiry in state['degraded'].items()):
                 return None
+            # Once the model's primary provider recovers, a fallback provider
+            # must never stay sticky across tasks.
+            primary = _primary_provider_for_model(model)
+            if primary and provider != primary:
+                primary_degraded = any(p == primary and expiry > moment
+                                       for p, expiry in state['degraded'].items())
+                if not primary_degraded:
+                    state['sticky'].pop(key, None)
+                    self._persist(state)
+                    return None
             return provider
 
     def set_sticky(self, provider: str, model: str | None = None, *,
@@ -528,6 +560,14 @@ class ProviderHealthStore:
         with self._lock:
             moment = self._now(now)
             state = self._load()
+            primary = _primary_provider_for_model(model)
+            # Ignore a fallback pin only while the primary provider is
+            # HEALTHY; a fallback provider MUST be pinnable when the primary
+            # is currently degraded.
+            if (primary and provider != primary
+                    and not any(p == primary and expiry > moment
+                                for p, expiry in state['degraded'].items())):
+                return
             if any(p == provider and expiry > moment
                    for p, expiry in state['degraded'].items()):
                 return

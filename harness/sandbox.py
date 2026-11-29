@@ -4161,6 +4161,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             default_model=task['model'],
                             reasoning_max_tokens=task.get('reasoning_max_tokens'),
                             allowed_files=task.get('files'),
+                            read_only_files=task.get('read_only_files'),
                             health_store=health_store,
                             max_context_tokens=task.get('max_context_tokens'),
                             fallback_teacher_model=task.get('fallback_teacher_model'),
@@ -4374,7 +4375,10 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                     result['observed_cost'] = None
                                     hashes_before_repair = _fh(task['files'])
                                     if proxy is not None and hasattr(proxy, 'reset_session'):
-                                        proxy.reset_session()
+                                        try:
+                                            proxy.reset_session(default_model=repair_model, max_steps=repair_max_steps)
+                                        except TypeError:
+                                            proxy.reset_session()
                                     try:
                                         event(run_dir, 'micro_repair_started', session_id=sid2, round=repair_round)
                                         try:

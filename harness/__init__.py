@@ -21,6 +21,7 @@ from .guards import (
     check_egress_payload,
     check_readonly_sql_tool_calls,
     check_sql_syntax,
+    collect_baseline_phi_tokens,
     collect_python_top_symbols,
     compact_context_window,
     compact_stale_reads,
@@ -94,6 +95,7 @@ from .sandbox import (
 __all__ = [
     '__version__',
     'check_allowed_files_syntax', 'check_cot_and_slop_integrity', 'check_sql_syntax', 'collect_python_top_symbols',
+    'collect_baseline_phi_tokens',
     '_message_text', 'detect_duplicate_tool_calls', 'detect_edit_oscillation', '_sql_skeleton_lines',
     'build_file_skeletons', 'build_cross_file_symbol_context',
     'build_preloaded_file_excerpts', 'extract_compact_test_failure',

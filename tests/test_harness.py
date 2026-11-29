@@ -10402,6 +10402,270 @@ class TestEgressPiiAndSecretCanaries(HarnessTestCase):
         self.assertEqual(self._violations(clean), [])
 
 
+class TestFeedbackLoopAndEgressBoundaryFixes(HarnessTestCase):
+    def _read(self, path):
+        return {'role': 'assistant', 'tool_calls': [
+            {'function': {'name': 'read',
+                          'arguments': json.dumps({'filePath': path})}}]}
+
+    def _edit(self, path, old, new):
+        return {'role': 'assistant', 'tool_calls': [
+            {'function': {'name': 'edit',
+                          'arguments': json.dumps({'filePath': path,
+                                                   'oldString': old,
+                                                   'newString': new})}}]}
+
+    def _tools_payload(self, messages):
+        tools = [{'type': 'function', 'function': {'name': 'read'}},
+                 {'type': 'function', 'function': {'name': 'edit'}}]
+        return json.dumps({'model': GLM, 'messages': messages, 'tools': tools}).encode()
+
+    def test_parallel_reads_in_single_turn_do_not_trigger_stall_or_narrowing(self):
+        parallel = {'role': 'assistant', 'tool_calls': [
+            {'function': {'name': 'read',
+                          'arguments': json.dumps({'filePath': 'f%d.py' % i})}}
+            for i in range(5)]}
+        msgs = [{'role': 'user', 'content': 'go'}, parallel]
+        self.assertIsNone(detect_zero_edit_read_stall(msgs, min_read_turns=3))
+
+        separate = [{'role': 'user', 'content': 'go'}] + [
+            self._read('f%d.py' % i) for i in range(5)]
+        stall = detect_zero_edit_read_stall(separate, min_read_turns=3)
+        self.assertIsNotNone(stall)
+        self.assertEqual(stall['write_edit_calls'], 0)
+
+        upstream, captured = _scripted_upstream([{'status': 200}])
+        proxy = OpenRouterGuardProxy(lambda: None,
+                                     upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+                                     max_steps=10)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            self.assertEqual(_post_chat(proxy.base_url, self._tools_payload(msgs)), 200)
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            upstream.shutdown(); upstream.server_close()
+        self.assertEqual(len(captured), 1)
+        names = {t.get('function', {}).get('name') for t in captured[0].get('tools', [])}
+        self.assertIn('read', names)
+
+    def test_edit_oscillation_skips_untested_streak_without_exec_tool_and_distinct_hunks_not_flagged(self):
+        msgs = [{'role': 'user', 'content': 'fix it'},
+                self._edit('a.py', 'x = 1', 'x = 2'),
+                {'role': 'tool', 'content': 'ok'},
+                self._edit('a.py', 'x = 2', 'x = 3'),
+                {'role': 'tool', 'content': 'ok'},
+                self._edit('a.py', 'x = 3', 'x = 4'),
+                {'role': 'tool', 'content': 'ok'},
+                self._edit('a.py', 'x = 4', 'x = 5')]
+        self.assertIsNone(detect_edit_oscillation(msgs, has_exec_tool=False))
+        # Reverting still trips the cycle detector.
+        revert = [{'role': 'user', 'content': 'fix it'},
+                  self._edit('a.py', 'x = 1', 'x = 2'),
+                  {'role': 'tool', 'content': 'ok'},
+                  self._edit('a.py', 'x = 2', 'x = 1')]
+        self.assertEqual(detect_edit_oscillation(revert),
+                         {'oscillating': True, 'file': 'a.py', 'reason': 'revert_cycle'})
+        # Distinct hunks on one file are distinct calls, not duplicates.
+        distinct = [{'role': 'user', 'content': 'go'},
+                    self._edit('a.py', 'x = 1', 'x = 2'),
+                    {'role': 'tool', 'content': 'ok'},
+                    self._edit('a.py', 'y = 1', 'y = 2'),
+                    {'role': 'tool', 'content': 'ok'},
+                    self._edit('a.py', 'z = 1', 'z = 2')]
+        self.assertEqual(detect_duplicate_tool_calls(distinct), [])
+
+    def test_fp8_routing_ignores_degraded_providers_and_fallback_sticky_clears_when_primary_healthy(self):
+        body = json.dumps({'model': DEEPSEEK,
+                           'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+        out = json.loads(apply_provider_routing(body, '/chat/completions', turn_index=1,
+                                                degraded_providers={'SiliconFlow'}))
+        self.assertEqual(out['provider']['ignore'], ['siliconflow'])
+
+        store = ProviderHealthStore(self.path('health-fp8.json'), ttl_seconds=100)
+        now = 1000.0
+        store.mark_degraded('z-ai', now=now)
+        store.set_sticky('novita', GLM, now=now)
+        self.assertEqual(store.get_sticky(GLM, now=now), 'novita')
+        now = 1200.0  # z-ai degradation TTL expired -> primary healthy again
+        self.assertIsNone(store.get_sticky(GLM, now=now))
+        store.set_sticky('novita', GLM, now=now)
+        self.assertIsNone(store.get_sticky(GLM, now=now))
+
+    def test_reset_session_isolates_model_sticky_and_updates_max_steps(self):
+        upstream, captured = _scripted_upstream([{'status': 200}])
+        proxy = OpenRouterGuardProxy(lambda: None,
+                                     upstream_url='http://127.0.0.1:%d' % upstream.server_port)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            proxy.reset_session(default_model=DEEPSEEK, max_steps=8)
+            self.assertEqual(proxy.max_steps, 8)
+            self.assertIsNone(proxy.sticky_provider)
+            body = json.dumps({'model': DEEPSEEK,
+                               'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+            self.assertEqual(_post_chat(proxy.base_url, body), 200)
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            upstream.shutdown(); upstream.server_close()
+        self.assertEqual(len(captured), 1)
+        order = captured[0].get('provider', {}).get('order')
+        self.assertNotEqual(order, ['z-ai'])
+
+    def test_sse_preflight_error_payload_fails_over_and_long_stream_does_not_degrade_ttft(self):
+        import unittest.mock as _mock
+
+        calls = []
+        calls2 = []
+
+        error_chunk = (b'data: ' + json.dumps({'error': {'message': 'provider.unknown'},
+                                               'provider': 'novita'}).encode() + b'\n\n')
+        ok_chunk = (b'data: ' + json.dumps(
+            {'id': 'gen-1', 'provider': 'z-ai',
+             'choices': [{'delta': {'content': 'ok'}}]}).encode() + b'\n\n')
+
+        class _SSEHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(length)
+                calls.append(1)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                if len(calls) == 1:
+                    self.wfile.write(error_chunk)
+                    self.wfile.flush()
+                else:
+                    self.wfile.write(ok_chunk + b'data: [DONE]\n\n')
+                    self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        class _SSEHandler2(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(length)
+                calls2.append(1)
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                # First data chunk arrives immediately (fast TTFT below the
+                # latency threshold); the rest of the stream arrives after a
+                # delay longer than the threshold.
+                self.wfile.write(ok_chunk)
+                self.wfile.flush()
+                time.sleep(0.09)
+                self.wfile.write(ok_chunk + b'data: [DONE]\n\n')
+                self.wfile.flush()
+
+            def log_message(self, *args):
+                pass
+
+        failover_upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _SSEHandler)
+        threading.Thread(target=failover_upstream.serve_forever, daemon=True).start()
+        proxy = OpenRouterGuardProxy(
+            lambda: None, upstream_url='http://127.0.0.1:%d' % failover_upstream.server_port)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        try:
+            body = json.dumps({'model': GLM,
+                               'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+            status = _post_chat(proxy.base_url, body)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(calls), 2)
+            self.assertIn('novita', proxy.degraded_providers)
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            failover_upstream.shutdown(); failover_upstream.server_close()
+
+        ttft_upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _SSEHandler2)
+        threading.Thread(target=ttft_upstream.serve_forever, daemon=True).start()
+        proxy2 = OpenRouterGuardProxy(
+            lambda: None, upstream_url='http://127.0.0.1:%d' % ttft_upstream.server_port)
+        threading.Thread(target=proxy2.serve_forever, daemon=True).start()
+        try:
+            with _mock.patch('harness.proxy.PROVIDER_LATENCY_THRESHOLD_SECONDS', 0.05):
+                self.assertEqual(_post_chat(proxy2.base_url, body), 200)
+            self.assertEqual(len(calls2), 1)
+            self.assertEqual(proxy2.degraded_providers, set())
+            self.assertEqual(proxy2.sticky_provider, 'z-ai')
+        finally:
+            proxy2.shutdown(); proxy2.server_close()
+            ttft_upstream.shutdown(); ttft_upstream.server_close()
+
+    def test_baseline_phi_tokens_allow_scoped_test_fixtures_but_never_secrets_or_sql_runs(self):
+        fixture = self.path('test_fixture_payload.py')
+        with open(fixture, 'w') as fh:
+            fh.write("SSN = '" + '123-' + "45-6789'\n")
+            fh.write("MARKER = '" + 'CANARY_' + "PHI_FIX1'\n")
+            fh.write("KEY = '" + 'sk-' + "or-v1-test99'\n")
+
+        allowed_body = json.dumps({'model': GLM, 'messages': [
+            {'role': 'user', 'content': 'patient SSN ' + '123-' + '45-6789 and '
+             + 'CANARY_' + 'PHI_FIX1'}]}).encode()
+        key_body = json.dumps({'model': GLM, 'messages': [
+            {'role': 'user', 'content': 'leak ' + 'sk-' + 'or-v1-test99'}]}).encode()
+        unseen_body = json.dumps({'model': GLM, 'messages': [
+            {'role': 'user', 'content': 'patient DOB 1950-01-01, SSN '
+             + '234-' + '56-7890'}]}).encode()
+
+        def _serve(enforce):
+            upstream, _captured = _scripted_upstream([{'status': 200}] * 8)
+            proxy = OpenRouterGuardProxy(
+                lambda: None,
+                upstream_url='http://127.0.0.1:%d' % upstream.server_port,
+                allowed_files=[fixture],
+                enforce_egress_guard=True,
+                enforce_readonly_sql=enforce)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            return proxy, upstream
+
+        proxy, upstream = _serve(False)
+        try:
+            # Baseline fixture tokens pass when PHI context is armed and
+            # egress is enforced but SQL guard is off.
+            self.assertEqual(_post_chat(proxy.base_url, allowed_body), 200)
+            # Secrets are always blocked, baseline or not.
+            self.assertGreaterEqual(_post_chat(proxy.base_url, key_body), 400)
+            # Unseen SSN without tools: blocked against baseline tokens.
+            self.assertGreaterEqual(_post_chat(proxy.base_url, unseen_body), 400)
+        finally:
+            proxy.shutdown(); proxy.server_close()
+            upstream.shutdown(); upstream.server_close()
+
+        sql_proxy, sql_upstream = _serve(True)
+        try:
+            self.assertGreaterEqual(_post_chat(sql_proxy.base_url, allowed_body), 400)
+        finally:
+            sql_proxy.shutdown(); sql_proxy.server_close()
+            sql_upstream.shutdown(); sql_upstream.server_close()
+
+        # A payload carrying an edit tool is a static file worker: the newly
+        # authored SSN is allowed, but query/bash tools or the SQL guard
+        # re-enable the egress checks.
+        edit_tools = [{'type': 'function', 'function': {'name': 'edit'}}]
+        edit_body = json.dumps({'model': GLM, 'tools': edit_tools, 'messages': [
+            {'role': 'user', 'content': 'patient SSN ' + '234-' + '56-7890'}]}).encode()
+        query_tools = [{'type': 'function', 'function': {'name': 'query_warehouse'}}]
+        query_body = json.dumps({'model': GLM, 'tools': query_tools, 'messages': [
+            {'role': 'user', 'content': 'patient SSN ' + '234-' + '56-7890'}]}).encode()
+        bash_tools = [{'type': 'function', 'function': {'name': 'bash'}}]
+        bash_body = json.dumps({'model': GLM, 'tools': bash_tools, 'messages': [
+            {'role': 'user', 'content': 'patient SSN ' + '234-' + '56-7890'}]}).encode()
+        key_tools_body = json.dumps({'model': GLM, 'tools': edit_tools, 'messages': [
+            {'role': 'user', 'content': 'leak ' + 'sk-' + 'or-v1-test99'}]}).encode()
+
+        edit_proxy, edit_upstream = _serve(False)
+        try:
+            self.assertEqual(_post_chat(edit_proxy.base_url, edit_body), 200)
+            self.assertGreaterEqual(_post_chat(edit_proxy.base_url, query_body), 400)
+            self.assertGreaterEqual(_post_chat(edit_proxy.base_url, bash_body), 400)
+            self.assertGreaterEqual(_post_chat(edit_proxy.base_url, key_tools_body), 400)
+        finally:
+            edit_proxy.shutdown(); edit_proxy.server_close()
+            edit_upstream.shutdown(); edit_upstream.server_close()
+
+
 if __name__ == '__main__':
     unittest.main()
 

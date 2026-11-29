@@ -47,6 +47,7 @@ __all__ = [
     "check_python_undefined_names",
     "check_readonly_sql_tool_calls",
     "check_sql_syntax",
+    "collect_baseline_phi_tokens",
     "check_yaml_and_jinja_integrity",
     "collect_python_top_symbols",
     "compact_context_window",
@@ -137,6 +138,14 @@ _CREDENTIAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("SYNTH_SSN canary", re.compile(r"SYNTH_SSN_[0-9-]+")),
 )
 
+#: Credential labels that are real secrets, never baseline PHI canaries.
+_SECRET_ONLY_LABELS: frozenset[str] = frozenset({"sk-or-v1-...", "PRIVATE KEY-----"})
+
+#: Canary PHI patterns (excludes secret-only credential patterns).
+_PHI_CANARY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (lbl, pat) for lbl, pat in _CREDENTIAL_PATTERNS if lbl not in _SECRET_ONLY_LABELS
+)
+
 #: Strict, high-precision US SSN pattern. Excludes invalid area codes
 #: (000, 666, 900-999) so random numeric identifiers rarely match.
 _SSN_PATTERN: re.Pattern[str] = re.compile(r"\b(?!000|666|9\d\d)\d{3}-\d{2}-\d{4}\b")
@@ -148,6 +157,32 @@ _PHI_CONTEXT_RE: re.Pattern[str] = re.compile(
 
 #: Forbidden egress keys whose subtree is always treated as PHI-bearing.
 _PHI_KEY_NAMES: frozenset[str] = frozenset({"phi_rows", "patient_records", "mrn_list"})
+
+def collect_baseline_phi_tokens(
+    paths: Iterable[str | Path] | None, *, max_file_bytes: int = 2_097_152
+) -> frozenset[str]:
+    """Collect exact PHI/canary tokens already present in baseline files.
+
+    Reads each path (up to ``max_file_bytes`` bytes, UTF-8 with replacement)
+    and returns every exact matched SSN or PHI-canary substring. Secret-only
+    credential patterns are never included.
+    """
+    tokens: set[str] = set()
+    for p in paths or ():
+        try:
+            path = Path(p)
+            if not path.is_file():
+                continue
+            text = path.read_bytes()[:max_file_bytes].decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in _SSN_PATTERN.finditer(text):
+            tokens.add(m.group(0))
+        for _lbl, pat in _PHI_CANARY_PATTERNS:
+            for m in pat.finditer(text):
+                tokens.add(m.group(0))
+    return frozenset(tokens)
+
 
 #: SQL tool names subject to read-only enforcement.
 _SQL_TOOL_NAMES: frozenset[str] = frozenset(
@@ -1661,18 +1696,19 @@ def detect_zero_edit_read_stall(
     """
     read_calls = 0
     write_edit_calls = 0
+    read_turns = 0
     for message in messages:
         if not isinstance(message, dict):
             continue
         names: list[Any] = []
+        message_has_read = False
         tool_calls = message.get("tool_calls")
         if isinstance(tool_calls, list):
             for call in tool_calls:
                 if isinstance(call, dict):
                     fn = call.get("function")
-                    if isinstance(fn, dict):
-                        names.append(fn.get("name"))
-                    names.append(call.get("name"))
+                    raw_name = fn.get("name") if isinstance(fn, dict) and fn.get("name") else call.get("name")
+                    names.append(raw_name)
         content = message.get("content")
         if isinstance(content, list):
             for block in content:
@@ -1686,7 +1722,10 @@ def detect_zero_edit_read_stall(
                 write_edit_calls += 1
             elif normalized in _READ_TOOL_NAMES:
                 read_calls += 1
-    if write_edit_calls == 0 and read_calls >= min_read_turns:
+                message_has_read = True
+        if message_has_read:
+            read_turns += 1
+    if write_edit_calls == 0 and read_turns >= min_read_turns:
         return {"read_calls": read_calls, "write_edit_calls": 0}
     return None
 
@@ -1966,6 +2005,9 @@ def check_egress_payload(
     *,
     allowed_models: Iterable[str] | None = None,
     max_payload_bytes: int = MAX_EGRESS_PAYLOAD_BYTES,
+    allowed_phi_tokens: Collection[str] | None = None,
+    allow_baseline_for_forbidden_keys: bool = False,
+    enforce_phi_canaries: bool = True,
 ) -> list[str]:
     """Validate an outbound LLM request payload before it leaves the local proxy.
 
@@ -1978,8 +2020,14 @@ def check_egress_payload(
 
     Fail-closed: a raw body that is not parseable JSON yields a blocking
     violation rather than being allowed through.
+
+    When ``enforce_phi_canaries`` is False, only secret-only credential
+    patterns (``_SECRET_ONLY_LABELS``) and the strict SSN scan are skipped;
+    forbidden egress keys, credential secrets, model allowlist, size limits,
+    and fail-closed JSON handling always remain active.
     """
     violations: list[str] = []
+    allowed_phi_set = set(allowed_phi_tokens) if allowed_phi_tokens else set()
     if isinstance(payload, (str, bytes, bytearray)):
         try:
             payload = json.loads(payload)
@@ -2012,16 +2060,27 @@ def check_egress_payload(
                 if not text:
                     continue
                 for label, pattern in _CREDENTIAL_PATTERNS:
-                    if pattern.search(text):
+                    if label not in _SECRET_ONLY_LABELS and not enforce_phi_canaries:
+                        continue
+                    if label in _SECRET_ONLY_LABELS:
+                        triggered = pattern.search(text) is not None
+                    else:
+                        triggered = any(
+                            m.group(0) not in allowed_phi_set
+                            for m in pattern.finditer(text)
+                        )
+                    if triggered:
                         violations.append(
                             f"leaked credential pattern ({label}) in messages[{idx}]"
                         )
-                if _SSN_PATTERN.search(text) and (
-                    phi_key or _PHI_CONTEXT_RE.search(text)
-                ):
-                    violations.append(
-                        f"leaked PHI canary (SSN) in messages[{idx}]"
-                    )
+                if enforce_phi_canaries:
+                    ssn_matches = [m.group(0) for m in _SSN_PATTERN.finditer(text)]
+                    if any(tok not in allowed_phi_set for tok in ssn_matches) and (
+                        phi_key or _PHI_CONTEXT_RE.search(text)
+                    ):
+                        violations.append(
+                            f"leaked PHI canary (SSN) in messages[{idx}]"
+                        )
 
     if allowed_models is not None:
         allowed_set = set(allowed_models)
@@ -2392,7 +2451,31 @@ def _extract_oscillation_target(tool_name: str, raw_arguments: Any) -> str:
     if not args:
         return ""
     if tool_name == "edit":
-        return _stale_tool_file_path(args)
+        file_path = _stale_tool_file_path(args)
+        if not file_path:
+            return ""
+        val = None
+        for key in ('old_string', 'oldString', 'old'):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                val = v
+                break
+        if not (isinstance(val, str) and val.strip()):
+            for key in ('new_string', 'newString', 'new'):
+                v = args.get(key)
+                if isinstance(v, str) and v.strip():
+                    val = v
+                    break
+        anchor = ""
+        if isinstance(val, str):
+            for line in val.splitlines():
+                stripped = line.strip()
+                if stripped:
+                    anchor = stripped[:60]
+                    break
+        if anchor:
+            return f"{file_path}::{anchor}"
+        return file_path
     if tool_name in ("query_warehouse", "get_metric_lineage"):
         for key in _SQL_TARGET_KEYS:
             val = args.get(key)
@@ -2572,7 +2655,7 @@ def _extract_edit_call(tool_name: str, raw_arguments: Any) -> tuple[str, str, st
     return file_path, _first(_EDIT_OLD_KEYS), _first(_EDIT_NEW_KEYS)
 
 
-def detect_edit_oscillation(messages: Iterable[Mapping[str, Any]] | None) -> dict[str, str] | None:
+def detect_edit_oscillation(messages: Iterable[Mapping[str, Any]] | None, *, has_exec_tool: bool = True) -> dict[str, str] | None:
     """H-32: detect edit oscillation / untested edit plateaus.
 
     Scans assistant ``tool_calls`` for edit tools and returns a dict when
@@ -2609,7 +2692,7 @@ def detect_edit_oscillation(messages: Iterable[Mapping[str, Any]] | None) -> dic
                 edit_calls.append(call)
                 file_path = call[0]
                 streaks[file_path] = streaks.get(file_path, 0) + 1
-                if streaks[file_path] >= 4:
+                if has_exec_tool and streaks[file_path] >= 4:
                     return {'oscillating': True, 'file': file_path,
                             'reason': 'untested_edit_streak'}
 

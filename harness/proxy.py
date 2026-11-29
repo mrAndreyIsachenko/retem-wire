@@ -28,6 +28,7 @@ from .guards import (
     check_cot_and_slop_integrity,
     check_egress_payload,
     check_readonly_sql_tool_calls,
+    collect_baseline_phi_tokens,
     collect_python_top_symbols,
     compact_context_window,
     compact_stale_reads,
@@ -45,7 +46,7 @@ try:
     from .routing import MODEL_PROVIDER_PREFS
 except ImportError:  # pragma: no cover - routing module without provider prefs table
     MODEL_PROVIDER_PREFS = ()
-from .routing import ProviderHealthStore, apply_provider_routing
+from .routing import ProviderHealthStore, apply_provider_routing, canonicalize_provider_slug
 from .telemetry import HarnessTracer
 
 #: Built-in edit tools whose presence conflicts with bundled patch tools.
@@ -122,6 +123,73 @@ def strip_provider_dollar_keys(obj):
     return obj
 
 
+def _canonical_model_key(model: str | None) -> str:
+    if not isinstance(model, str) or not model.strip():
+        return ''
+    m = model.strip()
+    return m if m.startswith('openrouter/') else 'openrouter/' + m
+
+
+def _payload_has_exec_tool(payload):
+    if not isinstance(payload, dict):
+        return False
+    tools = payload.get('tools')
+    if not isinstance(tools, list):
+        return False
+    for t in tools:
+        if isinstance(t, dict):
+            fn = t.get('function')
+            name = fn.get('name') if isinstance(fn, dict) else None
+            name = name or t.get('name')
+            if isinstance(name, str) and name.lower() in {'bash', 'test'}:
+                return True
+    return False
+
+
+#: Tools that can execute code or reach runtime/external data sources.
+#: Their presence forces full PHI canary egress checks even when the rest of
+#: the tool set looks like a static file worker.
+_RUNTIME_DATA_OR_EXEC_TOOLS = frozenset({
+    'bash', 'sh', 'zsh', 'shell', 'exec', 'terminal', 'test',
+    'webfetch', 'websearch', 'fetch', 'http',
+    'query_warehouse', 'execute_sql', 'run_sql', 'sql_query',
+})
+
+#: Prefixes identifying MCP or SQL-backed tools that may reach live data.
+_RUNTIME_TOOL_NAME_PREFIXES = ('mcp_', 'mcp-', 'sql_')
+
+
+def _payload_is_static_file_worker_only(payload) -> bool:
+    """True iff no declared tool can execute code or reach runtime data.
+
+    Uses a capability denylist instead of a file-worker allowlist, so
+    harmless non-exec metadata tools (``todowrite``, ``todoread``, ``skill``,
+    ``question``, ...) that OpenCode workers declare alongside
+    ``read``/``edit`` do not disqualify the payload.
+    """
+    if not isinstance(payload, dict):
+        return False
+    tools = payload.get('tools')
+    if not isinstance(tools, list) or not tools:
+        return False
+    for t in tools:
+        if not isinstance(t, dict):
+            return False
+        fn = t.get('function')
+        name = fn.get('name') if isinstance(fn, dict) else None
+        name = name or t.get('name')
+        if not isinstance(name, str):
+            return False
+        n = name.lower()
+        if not n:
+            return False
+        if n in _RUNTIME_DATA_OR_EXEC_TOOLS:
+            return False
+        if n.startswith(_RUNTIME_TOOL_NAME_PREFIXES):
+            return False
+    return True
+
+
 def _narrow_tools_to_mutations_only(payload: dict) -> list[str]:
     """Drop read-only exploration tools from ``payload['tools']`` when at least
     one mutating/submit tool remains. Returns the removed tool names ([] when
@@ -181,6 +249,7 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                  max_context_tokens: int | None = None,
                  sml_results_dir: str | Path | None = None,
                  max_steps: int | None = None,
+                 read_only_files: Iterable[str] | None = None,
                  sql_unique_keys: Mapping[str, Collection[str]] | None = None):
         self.gate = gate
         self.upstream_url = upstream_url.rstrip('/')
@@ -194,6 +263,10 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         self.allowed_models = list(allowed_models) if allowed_models is not None else None
         self.enforce_egress_guard = bool(enforce_egress_guard)
         self.enforce_readonly_sql = bool(enforce_readonly_sql)
+        self.read_only_files = list(read_only_files or [])
+        self.baseline_phi_tokens = (frozenset() if self.enforce_readonly_sql
+                                    else collect_baseline_phi_tokens(
+                                        [*self.allowed_files, *self.read_only_files]))
         if known_tables is not None:
             self.known_tables: set[str] | None = {
                 str(t).strip() for t in known_tables if str(t).strip()
@@ -232,6 +305,9 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                                    if health_store is not None else set())
         self.sticky_provider = (health_store.get_sticky(default_model)
                                 if health_store is not None else None)
+        self._sticky_by_model: dict[str, str] = {}
+        if self.sticky_provider and self.default_model:
+            self._sticky_by_model[_canonical_model_key(self.default_model)] = self.sticky_provider
         super().__init__((host, int(port)), _OpenRouterProxyHandler)
 
     @property
@@ -248,12 +324,25 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         with self._lock:
             return self._blocked_reason
 
-    def reset_session(self) -> None:
+    def reset_session(self, *, default_model: str | None = None,
+                      max_steps: int | None = None) -> None:
         """Reset per-session turn and block state while preserving billing and sticky provider."""
         with self._lock:
             self._turn_count = 0
             self._blocked_reason = None
             self._rejected_fanout_sql_hashes.clear()
+            if max_steps is not None:
+                self.max_steps = max_steps
+            if default_model is not None and (_canonical_model_key(default_model)
+                                              != _canonical_model_key(self.default_model)):
+                if self.sticky_provider and self.default_model:
+                    self._sticky_by_model[_canonical_model_key(self.default_model)] = \
+                        self.sticky_provider
+                self.default_model = default_model
+                new_key = _canonical_model_key(default_model)
+                self.sticky_provider = (self._sticky_by_model.get(new_key)
+                                        or (self.health_store.get_sticky(default_model)
+                                            if self.health_store is not None else None))
 
     def summary(self):
         with self._lock:
@@ -411,6 +500,9 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             task_id = sml_request_id.split('-step-', 1)[0].strip() or None
         body = self._read_body() if method == 'POST' else None
         entry = None
+        req_model_key = ''
+        def_model_key = _canonical_model_key(self.server.default_model)
+        routed_model = self.server.default_model or ''
         if method == 'POST':
             try:
                 reason = self.server.gate()
@@ -507,10 +599,17 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         enforce_context_budget(payload, max_tokens=8_000,
                                                protected_files=self.server.allowed_files)
                     body = json.dumps(payload).encode('utf-8')
+                enforce_phi = bool(
+                    self.server.enforce_readonly_sql
+                    or not self.server.allowed_files
+                    or not _payload_is_static_file_worker_only(payload)
+                )
                 egress_violations = check_egress_payload(
                     payload,
                     allowed_models=self.server.allowed_models,
+                    allowed_phi_tokens=self.server.baseline_phi_tokens,
                     max_payload_bytes=MAX_EGRESS_PAYLOAD_BYTES,
+                    enforce_phi_canaries=enforce_phi,
                 )
                 if egress_violations:
                     with self.server._lock:
@@ -615,7 +714,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                                                    'harness.turn_index': turn_index})
             # H-32: edit-oscillation / untested-edit plateau guard.
             if isinstance(messages, list):
-                osc = detect_edit_oscillation(messages)
+                osc = detect_edit_oscillation(messages,
+                                              has_exec_tool=_payload_has_exec_tool(payload))
                 if osc:
                     notices.append(
                         f"[HARNESS PLATEAU GUARD: you are oscillating on {osc['file']} "
@@ -648,12 +748,12 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 effective_max_steps = int(raw_max_steps) if raw_max_steps else self.server.max_steps
             except (TypeError, ValueError):
                 effective_max_steps = self.server.max_steps
-            hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=4)
+            hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=5)
                           if isinstance(messages, list) else None)
             narrow_tools = False
             if effective_max_steps is not None and turn_index >= effective_max_steps - 1:
                 narrow_tools = True
-            elif isinstance(hard_stall, dict) and hard_stall.get('read_calls', 0) >= 5:
+            elif hard_stall is not None:
                 narrow_tools = True
             if narrow_tools and isinstance(payload, dict):
                 removed_tools = _narrow_tools_to_mutations_only(payload)
@@ -781,9 +881,19 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             # Provider routing runs last so notices injected above land inside the
             # payload that apply_provider_routing scans for error signals, letting
             # the same turn immediately use the error-recovery reasoning budget.
+            req_raw_model = (payload.get('model')
+                             if isinstance(payload, dict) and isinstance(payload.get('model'), str)
+                             and payload.get('model') else self.server.default_model)
+            req_model_key = _canonical_model_key(req_raw_model)
             with self.server._lock:
                 degraded_snapshot = set(self.server.degraded_providers)
-                sticky_snapshot = self.server.sticky_provider
+                if req_model_key and def_model_key and req_model_key != def_model_key:
+                    sticky_snapshot = self.server._sticky_by_model.get(req_model_key)
+                else:
+                    sticky_snapshot = self.server.sticky_provider
+            if (req_model_key and def_model_key and req_model_key != def_model_key
+                    and sticky_snapshot is None and self.server.health_store is not None):
+                sticky_snapshot = self.server.health_store.get_sticky(req_raw_model)
             body = apply_provider_routing(body, self.path, default_model=self.server.default_model,
                                           turn_index=turn_index,
                                           reasoning_max_tokens=effective_reasoning_max_tokens,
@@ -819,10 +929,16 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
         def _mark_degraded(name):
             if not name:
                 return
+            from .routing import canonicalize_provider_slug
+            canon = canonicalize_provider_slug(name) or name
             with self.server._lock:
-                self.server.degraded_providers.add(name)
-                if self.server.sticky_provider == name:
+                self.server.degraded_providers.add(canon)
+                if (self.server.sticky_provider in (name, canon)
+                        or canonicalize_provider_slug(self.server.sticky_provider or '') == canon):
                     self.server.sticky_provider = None
+                for stale_key in [k for k, v in self.server._sticky_by_model.items()
+                                  if canonicalize_provider_slug(v or '') == canon]:
+                    self.server._sticky_by_model.pop(stale_key, None)
             if self.server.health_store is not None:
                 self.server.health_store.mark_degraded(name)
             self.server.tracer.record_span('guard.provider_circuit_breaker', kind='GUARDRAIL', status='ERROR',
@@ -853,9 +969,11 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
         ctype = None
         is_sse = False
         preflight_chunks: list[bytes] = []
+        first_byte_elapsed = 0.0
         try:
             for attempt in range(2):
                 try:
+                    attempt_start = time.monotonic()
                     resp = urllib.request.urlopen(req, timeout=self.server.request_timeout)
                     status = getattr(resp, 'status', 200)
                     hdr_provider = resp.headers.get('X-OpenRouter-Provider')
@@ -899,12 +1017,45 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                         raise TimeoutError('sse_first_token_timeout')
                                     continue
                                 preflight_chunks.append(first_chunk)
+                                # SSE preflight provider-error detection: an
+                                # in-stream error JSON as the first data line
+                                # must fail over BEFORE headers are committed.
+                                if first_chunk.lstrip().startswith(b'data:'):
+                                    raw_data = first_chunk.lstrip()[5:].strip()
+                                    if raw_data and raw_data != b'[DONE]':
+                                        try:
+                                            err_obj = json.loads(raw_data)
+                                        except (UnicodeDecodeError, ValueError):
+                                            err_obj = None
+                                        if isinstance(err_obj, dict):
+                                            ch0 = None
+                                            if isinstance(err_obj.get('choices'), list) \
+                                                    and err_obj['choices']:
+                                                ch0 = err_obj['choices'][0]
+                                            err_hit = bool(err_obj.get('error'))
+                                            if not err_hit and isinstance(ch0, dict):
+                                                delta = (ch0.get('delta')
+                                                         if isinstance(ch0.get('delta'), dict)
+                                                         else {})
+                                                err_hit = (
+                                                    bool(ch0.get('error'))
+                                                    or (ch0.get('finish_reason') == 'error'
+                                                        and not delta.get('content')
+                                                        and not delta.get('tool_calls')))
+                                            if err_hit:
+                                                prov = (err_obj.get('provider')
+                                                        or err_obj.get('provider_name'))
+                                                if isinstance(prov, str) and prov:
+                                                    degraded_provider[0] = prov
+                                                raise TimeoutError(
+                                                    'sse_preflight_provider_error')
                                 break
                         finally:
                             try:
                                 sock.settimeout(self.server.request_timeout)
                             except Exception:
                                 pass
+                    first_byte_elapsed = time.monotonic() - attempt_start
                     break
                 except (TimeoutError, socket.timeout, urllib.error.URLError) as exc:
                     try:
@@ -924,48 +1075,73 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             if body:
                                 with self.server._lock:
                                     degraded_snapshot = set(self.server.degraded_providers)
-                                    sticky_snapshot = self.server.sticky_provider
+                                    sticky_snapshot = None
                                 retry_body = apply_provider_routing(
                                     body, self.path,
                                     default_model=self.server.default_model,
                                     turn_index=turn_index,
                                     reasoning_max_tokens=self.server.reasoning_max_tokens,
                                     degraded_providers=degraded_snapshot,
-                                    sticky_provider=sticky_snapshot,
+                                    sticky_provider=None,
                                     upstream_mode=self.server.upstream_mode,
                                     fallback_teacher_model=self.server.fallback_teacher_model)
                                 next_provider = None
+                                ignored_slugs = set()
                                 try:
                                     retry_payload = json.loads(retry_body)
                                     if isinstance(retry_payload, dict):
                                         provider = retry_payload.get('provider')
-                                        if (isinstance(provider, dict)
-                                                and isinstance(provider.get('order'), list)
-                                                and provider['order']):
-                                            next_provider = provider['order'][0]
+                                        if isinstance(provider, dict):
+                                            if isinstance(provider.get('order'), list) and provider['order']:
+                                                next_provider = provider['order'][0]
+                                            if isinstance(provider.get('ignore'), list):
+                                                ignored_slugs = {
+                                                    canonicalize_provider_slug(x)
+                                                    for x in provider['ignore']
+                                                    if isinstance(x, str)
+                                                }
                                 except (UnicodeDecodeError, ValueError):
                                     pass
-                                if (next_provider
-                                        and next_provider not in degraded_snapshot
-                                        and next_provider != failed_provider):
+                                allowed_retry = (
+                                    (next_provider
+                                     and canonicalize_provider_slug(next_provider) not in {canonicalize_provider_slug(p) for p in degraded_snapshot}
+                                     and canonicalize_provider_slug(next_provider) != canonicalize_provider_slug(failed_provider or ''))
+                                    or (next_provider is None
+                                        and failed_provider
+                                        and canonicalize_provider_slug(failed_provider) in ignored_slugs)
+                                )
+                                if allowed_retry:
                                     body = retry_body
                                     degraded_provider[0] = next_provider
                                     req = urllib.request.Request(self._target_url(), data=body,
                                                                  headers=headers, method=method)
                                     continue
                     raise
+            def _record_healthy_sticky(raw_obs):
+                if not raw_obs:
+                    return
+                observed = canonicalize_provider_slug(raw_obs) or raw_obs
+                target_key = _canonical_model_key(routed_model or self.server.default_model)
+                newly_pinned = False
+                with self.server._lock:
+                    if observed not in self.server.degraded_providers:
+                        if target_key and self.server._sticky_by_model.get(target_key) is None:
+                            self.server._sticky_by_model[target_key] = observed
+                            newly_pinned = True
+                        if ((not def_model_key or not req_model_key or req_model_key == def_model_key)
+                                and self.server.sticky_provider is None):
+                            self.server.sticky_provider = observed
+                            newly_pinned = True
+                if newly_pinned and self.server.health_store is not None:
+                    store_model = ((routed_model or self.server.default_model)
+                                   if self.server.default_model is not None else None)
+                    self.server.health_store.set_sticky(observed, store_model)
             with resp:
                 if entry is not None:
                     with self.server._lock:
                         entry['http_status'] = status
-                if status == 200 and degraded_provider[0]:
-                    with self.server._lock:
-                        if (self.server.sticky_provider is None
-                                and degraded_provider[0] not in self.server.degraded_providers):
-                            self.server.sticky_provider = degraded_provider[0]
-                    if (self.server.health_store is not None
-                            and self.server.sticky_provider == degraded_provider[0]):
-                        self.server.health_store.set_sticky(degraded_provider[0], self.server.default_model)
+                if status == 200 and degraded_provider[0] and first_byte_elapsed <= _effective_latency_threshold():
+                    _record_healthy_sticky(degraded_provider[0])
                 self.send_response(status)
                 if ctype:
                     self.send_header('Content-Type', ctype)
@@ -1102,18 +1278,10 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         if entry is not None:
                             with self.server._lock:
                                 entry['error'] = 'client_disconnected'
-                if time.monotonic() - req_start > _effective_latency_threshold():
+                if first_byte_elapsed > _effective_latency_threshold():
                     _mark_degraded(degraded_provider[0])
-                elif status == 200:
-                    observed = degraded_provider[0]
-                    if observed:
-                        with self.server._lock:
-                            if (self.server.sticky_provider is None
-                                    and observed not in self.server.degraded_providers):
-                                self.server.sticky_provider = observed
-                        if (self.server.health_store is not None
-                                and self.server.sticky_provider == observed):
-                            self.server.health_store.set_sticky(observed, self.server.default_model)
+                elif status == 200 and degraded_provider[0]:
+                    _record_healthy_sticky(degraded_provider[0])
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else b''
             if exc.code == 429 or exc.code >= 500:
@@ -1198,7 +1366,8 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                      upstream_mode: str = 'openrouter', fallback_teacher_model: str | None = None,
                      max_context_tokens: int | None = None,
                      sml_results_dir: str | Path | None = None,
-                     max_steps: int | None = None):
+                     max_steps: int | None = None,
+                     read_only_files: Iterable[str] | None = None):
     srv = OpenRouterGuardProxy(gate, upstream_url=upstream_url, request_timeout=request_timeout,
                                default_model=default_model, reasoning_max_tokens=reasoning_max_tokens,
                                allowed_files=allowed_files, health_store=health_store, tracer=tracer,
@@ -1209,7 +1378,8 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                                upstream_mode=upstream_mode, fallback_teacher_model=fallback_teacher_model,
                                max_context_tokens=max_context_tokens,
                                sml_results_dir=sml_results_dir,
-                               max_steps=max_steps)
+                               max_steps=max_steps,
+                               read_only_files=read_only_files)
     thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     thread.start()
     try:
