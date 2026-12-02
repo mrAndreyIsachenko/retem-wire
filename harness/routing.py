@@ -49,7 +49,7 @@ def canonicalize_provider_slug(provider: str) -> str:
     return re.sub(r'[\s._]+', '-', name.lower()).strip('-')
 
 
-DEFAULT_MODEL = 'openrouter/z-ai/glm-5.3-flash'
+DEFAULT_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
 TEACHER_MODELS = {
     'qwen/qwen3-coder',
     'moonshotai/kimi-k2.5',
@@ -57,13 +57,16 @@ TEACHER_MODELS = {
     'deepseek/deepseek-r1',
 }
 CODEX_MINI_MODEL = 'openrouter/openai/gpt-5.1-codex-mini'
+DEEPSEEK_PRO_MODEL = 'openrouter/deepseek/deepseek-v4-pro-0813'
 DEFAULT_REPAIR_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
-SMART_MODEL = DEFAULT_REPAIR_MODEL
+SMART_MODEL = 'openrouter/z-ai/glm-5.3'
 DEFAULT_DIFF_CRITIC_MODEL = DEFAULT_REPAIR_MODEL
 MODELS = {
     DEFAULT_MODEL,
+    'openrouter/z-ai/glm-5.3-flash',
     'openrouter/z-ai/glm-5.1',
     'openrouter/deepseek/deepseek-v4.1-flash-1017',
+    DEEPSEEK_PRO_MODEL,
     CODEX_MINI_MODEL,
     'openrouter/z-ai/glm-5.3',
     'openrouter/z-ai/glm-5.3-flashx',
@@ -91,6 +94,7 @@ TENET_PROVIDER_ROUTING = {
 }
 SMART_TIER_MODELS = frozenset({
     CODEX_MINI_MODEL,
+    DEEPSEEK_PRO_MODEL,
     'openrouter/z-ai/glm-5.3',
     'openrouter/z-ai/glm-5.3-flashx',
     'openrouter/z-ai/glm-5.1',
@@ -110,6 +114,7 @@ MODEL_PROVIDER_PREFS = {
     'openrouter/z-ai/glm-5.3-flash': GLM_53_FLASH_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.1': GLM_51_PROVIDER_ROUTING,
     'openrouter/deepseek/deepseek-v4.1-flash-1017': FP8_PROVIDER_ROUTING,
+    DEEPSEEK_PRO_MODEL: FP8_PROVIDER_ROUTING,
     CODEX_MINI_MODEL: GPT_51_CODEX_MINI_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.3': GLM_53_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.3-flashx': GLM_53_FLASHX_PROVIDER_ROUTING,
@@ -226,7 +231,8 @@ def select_escalated_model(
 def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reasoning_max_tokens=None,
                            degraded_providers=None, sticky_provider=None,
                            upstream_mode: str = "openrouter",
-                           fallback_teacher_model: str | None = None) -> bytes:
+                           fallback_teacher_model: str | None = None,
+                           allow_escalation: bool = True) -> bytes:
     if upstream_mode not in ("openrouter", "vllm", "openai", "llamacpp"):
         raise ValueError(f"unsupported upstream_mode: {upstream_mode!r}")
     if not body or not path.rstrip('/').endswith(('/chat/completions', '/responses')):
@@ -241,10 +247,14 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
     if not isinstance(raw_model, str) or not raw_model:
         return body
     changed = False
-    selected_model = select_escalated_model(
-        payload.get('messages'),
-        current_model=raw_model,
-        fallback_teacher_model=fallback_teacher_model,
+    selected_model = (
+        select_escalated_model(
+            payload.get('messages'),
+            current_model=raw_model,
+            fallback_teacher_model=fallback_teacher_model,
+        )
+        if allow_escalation
+        else raw_model
     )
     if selected_model and selected_model != raw_model:
         payload['model'] = selected_model
@@ -411,7 +421,7 @@ def is_smart_tier_model(model: str | None) -> bool:
 def select_diff_critic_model(worker_model: str | None) -> str:
     """Pick a cross-family critic model distinct from the worker's family."""
     if isinstance(worker_model, str) and 'deepseek/' in worker_model:
-        return DEFAULT_MODEL
+        return 'openrouter/z-ai/glm-5.3-flash'
     return DEFAULT_DIFF_CRITIC_MODEL
 
 

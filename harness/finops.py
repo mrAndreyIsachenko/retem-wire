@@ -18,15 +18,15 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .proxy import GuardError
-from .routing import is_local_or_sml_model
+from .routing import is_local_or_sml_model, is_smart_tier_model
 
 DB = Path(os.environ.get("HARNESS_DB") or os.environ.get("OPENCODE_DB") or (Path.home() / ".local/share/opencode/opencode.db"))
 STATE = Path(os.environ.get("HARNESS_STATE_DIR") or (Path.home() / ".local/share/agent-harness/state"))
-LIMITS = {'max_steps': (16, 25), 'max_cost_usd': (.15, .30),
-          'max_task_cost_usd': (.40, .60), 'timeout_seconds': (240, 360),
+LIMITS = {'max_steps': (18, 25), 'max_cost_usd': (.15, .30),
+          'max_task_cost_usd': (.40, .75), 'timeout_seconds': (240, 360),
           'test_timeout_seconds': (120, 300)}
-SMART_TIER_LIMITS = {'max_steps': (18, 25), 'max_cost_usd': (.30, .50),
-                     'max_task_cost_usd': (.75, 1.00), 'timeout_seconds': (300, 420),
+SMART_TIER_LIMITS = {'max_steps': (28, 36), 'max_cost_usd': (.50, 1.00),
+                     'max_task_cost_usd': (1.00, 1.50), 'timeout_seconds': (420, 600),
                      'test_timeout_seconds': (120, 300)}
 
 _GEN_ID_CHARS = frozenset(
@@ -215,12 +215,16 @@ def resolved_cost(path, result):
     data = json.loads(reconciliation.read_text())
     if data.get('result_sha256') != hashlib.sha256(Path(path).read_bytes()).hexdigest():
         raise GuardError('reconciliation_source_changed')
-    valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id')) if s}
-    if (data.get('schema') != 'verified_billing.v1' or data.get('session_id') not in valid_sids
+    valid_sids = {s for s in (result.get('session_id'), result.get('micro_repair_session_id'), *(result.get('session_ids') or ())) if s}
+    session_ok = data.get('session_id') in valid_sids or (
+        data.get('session_id') is None and not valid_sids
+        and isinstance(data.get('evidence'), dict)
+        and data['evidence'].get('allow_operator_cap_fallback') is True)
+    if (data.get('schema') != 'verified_billing.v1' or not session_ok
             or data.get('task_id') != result.get('task_id')):
         raise GuardError('invalid_billing_reconciliation')
     cost = number(data.get('cost'), 'reconciled_cost')
-    if cost + 1e-10 < number(result.get('observed_cost', 0), 'observed_cost'):
+    if cost + 1e-10 < number(result.get('observed_cost') or 0, 'observed_cost'):
         raise GuardError('reconciliation_below_observed_cost')
     return cost
 
@@ -256,6 +260,8 @@ def fetch_generation_settled(generation_id, *, key=None, attempts=4, delays=(1.0
 
 def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation, db=DB):
     task_id = result['task_id']
+    op_fallback = bool(isinstance(evidence, dict)
+                       and evidence.get('allow_operator_cap_fallback') is True)
     target = run_dir / 'billing-reconciliation.json'
     if target.exists() or result.get('cost') is not None:
         raise GuardError('already_reconciled')
@@ -272,10 +278,13 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
             if snap is not None:
                 ledger = {**ledger, 'requests': request_records(snap, ledger['proxy'])}
     else:
-        snap = snapshot(db, result['session_id'])
-        if snap is None:
+        snap = snapshot(db, result['session_id']) if result.get('session_id') else None
+        if snap is None and op_fallback:
+            ledger = {'session_id': result.get('session_id'), 'requests': []}
+        elif snap is None:
             raise GuardError('missing_request_ledger')
-        ledger = {'session_id': result['session_id'], 'requests': request_records(snap)}
+        else:
+            ledger = {'session_id': result['session_id'], 'requests': request_records(snap)}
     rows = ledger['requests']
     proxy_by_gid = {
         d['generation_id']: d
@@ -331,14 +340,18 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
                               'resolution': 'local_telemetry_finished', 'total_cost': settled})
                 continue
             if resolution == 'conservative_step_cap':
-                if row.get('provider_request_ids'):
+                if row.get('provider_request_ids') and not op_fallback:
                     gid0 = row['provider_request_ids'][0]
                     p0 = proxy_by_gid.get(gid0)
                     if not (p0 and p0.get('completed') is False and p0.get('stream_cost') is None
                             and not os.environ.get('OPENROUTER_API_KEY')):
                         raise GuardError('provider_id_present_fetch_required')
-                if row.get('cost') is not None:
+                if row.get('cost') is not None and (not op_fallback or row.get('state') == 'finished'):
                     raise GuardError('finished_request_must_use_actual_cost')
+                if (op_fallback and row.get('cost') is not None
+                        and number(mapping.get('capped_cost'), 'capped_cost') + 1e-10
+                        < number(row['cost'], 'local_request_cost')):
+                    raise GuardError('conservative_cap_too_low')
                 if not all(isinstance(mapping.get(k), str) and mapping[k].strip()
                            for k in ('mapping_source', 'verified_by')):
                     raise GuardError('mapping_evidence_required')
@@ -376,6 +389,33 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
             elif not all(isinstance(mapping.get(k), str) and mapping[k].strip()
                          for k in ('mapping_source', 'verified_by')):
                 raise GuardError('mapping_evidence_required')
+            has_audit = all(
+                isinstance((mapping.get(k) or evidence.get(k)), str)
+                and (mapping.get(k) or evidence.get(k)).strip()
+                for k in ('mapping_source', 'verified_by'))
+            if op_fallback and has_audit:
+                fallback_exc = False
+                try:
+                    op_bill = fetch(gid)
+                except GuardError:
+                    op_bill, fallback_exc = None, True
+                if not fallback_exc and (
+                        not isinstance(op_bill, dict) or op_bill.get('id') != gid
+                        or not (op_bill.get('native_finish_reason') or op_bill.get('finish_reason')
+                                or op_bill.get('cancelled') is True)
+                        or op_bill.get('total_cost') is None):
+                    fallback_exc = True
+                if fallback_exc:
+                    pentry = proxy_by_gid.get(gid)
+                    cost = max(
+                        number(pentry['stream_cost'], 'proxy_stream_cost')
+                        if (pentry and pentry.get('stream_cost') is not None) else 0.0,
+                        number(row['cost'], 'local_request_cost')
+                        if row.get('cost') is not None else 0.0,
+                        min_step_cap)
+                    bills.append({'id': gid, 'ordinal': row['ordinal'],
+                                  'resolution': 'operator_aborted_stream_cap', 'total_cost': cost})
+                    continue
             try:
                 bill = fetch(gid)
             except GuardError as exc:
@@ -405,7 +445,10 @@ def _reconcile_locked(run_dir, path, result, evidence, *, fetch=fetch_generation
             bills.append({k: bill.get(k) for k in ('id', 'total_cost', 'created_at', 'provider_name',
                      'native_finish_reason', 'finish_reason', 'cancelled', 'tokens_prompt', 'tokens_completion')})
     total = math.fsum(b['total_cost'] for b in bills)
-    if total + 1e-10 < number(result.get('observed_cost', 0), 'observed_cost'):
+    obs_cost = number(result.get('observed_cost') or 0, 'observed_cost')
+    if op_fallback and total < obs_cost:
+        total = obs_cost
+    if total + 1e-10 < obs_cost:
         raise GuardError('reconciliation_below_observed_cost')
     record = {'schema': 'verified_billing.v1', 'task_id': task_id, 'session_id': result['session_id'],
               'result_sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'cost': total,
@@ -489,6 +532,89 @@ def build_unexposed_settlement_evidence(run_dir, *, verified_by, mapping_source,
     return {'session_id': ledger.get('session_id') or result['session_id'],
             'allow_proxy_stream_fallback': True, 'requests': supplied}
 
+def settle_unsettled_run_for_operator(run_dir, *, verified_by, mapping_source,
+                                      state=STATE, db=DB, fetch=None):
+    """Settle an un-reconciled run with explicit operator-audited evidence."""
+    if not isinstance(verified_by, str) or not verified_by.strip():
+        raise GuardError('verified_by_required')
+    if not isinstance(mapping_source, str) or not mapping_source.strip():
+        raise GuardError('mapping_source_required')
+    run_dir = Path(run_dir).resolve()
+    if run_dir.parent != (Path(state).resolve() / 'runs'):
+        raise GuardError('run_outside_journal')
+    path = run_dir / 'result.json'
+    res0 = json.loads(path.read_text())
+    with locks(state, [], res0.get('task_id') or run_dir.name):
+        result = json.loads(path.read_text())
+        if (run_dir / 'billing-reconciliation.json').exists() or result.get('cost') is not None:
+            return {'already_reconciled': True, 'cost': resolved_cost(path, result)}
+        if result.get('status') == 'pending':
+            pid = result.get('supervisor_pid')
+            dead = not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 1)
+            if not dead:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    dead = True
+                except PermissionError:
+                    dead = False
+            if not dead:
+                raise GuardError('worker_must_be_stopped_before_reconciliation')
+            result = {**result, 'status': 'blocked',
+                      'reason': result.get('reason') or 'orphaned_supervisor',
+                      'finished_at': time.time()}
+            private_write(path, result)
+        if (run_dir / 'requests.json').exists():
+            ledger = json.loads((run_dir / 'requests.json').read_text())
+        else:
+            try:
+                snap = (snapshot(db, result['session_id'])
+                        if result.get('session_id') and Path(db).is_file() else None)
+            except (sqlite3.Error, OSError):
+                snap = None
+            ledger = {'session_id': result.get('session_id'),
+                      'requests': request_records(snap) if snap is not None else []}
+        rows = ledger.get('requests') or []
+        obs = number(result.get('observed_cost') or 0, 'observed_cost')
+        meta = {'allow_operator_cap_fallback': True, 'allow_proxy_stream_fallback': True,
+                'verified_by': verified_by.strip(), 'mapping_source': mapping_source.strip()}
+        if not rows:
+            evidence = {'session_id': result.get('session_id'), 'requests': [],
+                        'empty_ledger_resolution': 'conservative_step_cap',
+                        'capped_cost': max(obs, 0.01), **meta}
+        else:
+            step_cap = max([number(r['cost'], 'local_request_cost')
+                            for r in rows if r.get('cost') is not None] + [0.01])
+            supplied = []
+            for row in rows:
+                if (row.get('state') == 'blocked_locally'
+                        and row.get('identity_status') == 'blocked_before_dispatch'):
+                    supplied.append({'ordinal': row['ordinal'],
+                                     'resolution': 'blocked_before_dispatch'})
+                elif row.get('provider_request_ids'):
+                    supplied.append({'ordinal': row['ordinal'],
+                                     'generation_id': row['provider_request_ids'][0],
+                                     'verified_by': verified_by.strip(),
+                                     'mapping_source': mapping_source.strip()})
+                elif row.get('state') == 'finished' and row.get('cost') is not None:
+                    supplied.append({'ordinal': row['ordinal'],
+                                     'resolution': 'local_telemetry_finished',
+                                     'verified_by': verified_by.strip(),
+                                     'mapping_source': mapping_source.strip()})
+                else:
+                    supplied.append({'ordinal': row['ordinal'],
+                                     'resolution': 'conservative_step_cap',
+                                     'capped_cost': max(
+                                         step_cap,
+                                         number(row['cost'], 'local_request_cost')
+                                         if row.get('cost') is not None else 0.0),
+                                     'verified_by': verified_by.strip(),
+                                     'mapping_source': mapping_source.strip()})
+            evidence = {'session_id': ledger.get('session_id') or result.get('session_id'),
+                        'requests': supplied, **meta}
+        return _reconcile_locked(run_dir, path, result, evidence,
+                                 fetch=fetch or fetch_generation, db=db)
+
 def auto_reconcile_from_proxy(run_dir, path, result, *, auth_bearer=None, fetch=None, db=DB):
     ledger_path = Path(run_dir) / 'requests.json'
     if not ledger_path.exists() or result.get('cost') is not None or not result.get('session_id'):
@@ -551,7 +677,7 @@ def auto_reconcile_from_proxy(run_dir, path, result, *, auth_bearer=None, fetch=
     return _reconcile_locked(Path(run_dir), Path(path), result, evidence,
                              fetch=fetch or fetch_generation, db=db)
 
-def prior_cost(state, task_id):
+def _prior_cost_scan(state, task_id):
     total = 0.0
     for path in (Path(state) / 'runs').glob('*/result.json'):
         try:
@@ -562,6 +688,37 @@ def prior_cost(state, task_id):
             raise GuardError('invalid_cost_journal')
         if result.get('task_id') != task_id:
             continue
+        total += resolved_cost(path, result)
+    return total
+
+def prior_cost(state, task_id):
+    try:
+        from .report import StateRunIndex
+        with StateRunIndex(state) as index:
+            index.sync()
+            conn = index.connection()
+            row = conn.execute(
+                'SELECT corrupt_reason FROM run_index WHERE corrupt_reason IS NOT NULL LIMIT 1'
+            ).fetchone()
+            if row is not None:
+                raise GuardError(row[0])
+            run_ids = [r[0] for r in conn.execute(
+                'SELECT run_id FROM run_index WHERE task_id = ?', (task_id,))]
+    except GuardError:
+        raise
+    except (sqlite3.Error, OSError):
+        return _prior_cost_scan(state, task_id)
+    total = 0.0
+    for run_id in run_ids:
+        if not run_id:
+            continue
+        path = Path(state) / 'runs' / run_id / 'result.json'
+        try:
+            result = json.loads(path.read_text())
+        except (OSError, ValueError):
+            raise GuardError('unreadable_cost_journal') from None
+        if not isinstance(result, dict):
+            raise GuardError('invalid_cost_journal')
         total += resolved_cost(path, result)
     return total
 
@@ -623,7 +780,14 @@ def clear_session_busy(db, sid, outcome='failed'):
 _EDIT_TOOL_NAMES = {'edit', 'write', 'multiedit', 'patch', 'apply_patch',
                     'harness_multiedit', 'harness_apply_patch'}
 
-_RECOVERABLE_EDIT_ERROR_MARKERS = ('could not find oldstring', 'no changes to apply', 'identical')
+_RECOVERABLE_EDIT_ERROR_MARKERS = (
+    'could not find oldstring', 'no changes to apply', 'identical',
+    'had 0 matches', 'ambiguous', 'rolled back', 'no edits provided',
+    'empty patch', 'anchor not found', 'no patch hunks found',
+    'invalid hunk line prefix', 'unexpected line outside hunk',
+    'no context or removed lines', 'missing or empty oldstring',
+    'only whitespace in oldstring',
+)
 
 def _is_recoverable_edit_error(tool_name, error_text):
     """Recoverable edit/write failures (mismatch, no-op, ambiguous match)."""
@@ -636,6 +800,39 @@ def _is_recoverable_edit_error(tool_name, error_text):
         return True
     # "Found N matches" ambiguous-match pattern ('Found ' together with ' matches').
     return 'found ' in low and ' matches' in low
+
+def _extract_completed_tool_text(st):
+    """Best-effort text of a completed tool output (output/content blocks)."""
+    if not isinstance(st, dict):
+        return ''
+    out = st.get('output')
+    if isinstance(out, str):
+        return out
+    content = st.get('content')
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for b in content:
+            if isinstance(b, dict):
+                t = b.get('text')
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(b, str):
+                parts.append(b)
+        return '\n'.join(parts)
+    return ''
+
+
+def _is_synthetic_edit_rejection(tool_name, text):
+    """Completed edit call whose output is a harness-side rejection, not a real edit."""
+    if tool_name not in _EDIT_TOOL_NAMES or not isinstance(text, str) or not text:
+        return False
+    if text.startswith('[HARNESS ') and any(
+            tag in text for tag in ('REJECTED]', 'ROLLED BACK]', 'ERROR]')):
+        return True
+    return text.startswith('Permission denied') or text.startswith('Failed to read ')
+
 
 def metrics(snap):
     errors, reads = _Counter(), _Counter()
@@ -654,8 +851,8 @@ def metrics(snap):
         if kind != 'assistant':
             continue
         steps += 1
-        model_error |= bool(data.get('error'))
-        unfinished |= not bool(data.get('finish'))
+        model_error = bool(data.get('error'))
+        unfinished = not bool(data.get('finish'))
         turn_input_errors = _Counter()
         turn_recoverable_errors = _Counter()
         turn_file_read_inputs = _Counter()
@@ -689,10 +886,31 @@ def metrics(snap):
                     limit = inp.get('limit') if inp.get('limit') is not None else inp.get('end_line')
                     window_reads[(path, offset, limit)] += 1
             elif part.get('name') in _EDIT_TOOL_NAMES and st.get('status') == 'completed':
+                out_text = _extract_completed_tool_text(st)
+                if _is_synthetic_edit_rejection(part.get('name'), out_text):
+                    # Completed but actually a harness-side rejection: count it
+                    # as an error, not as a real edit.
+                    if _is_recoverable_edit_error(part.get('name'), out_text):
+                        turn_recoverable_errors[part.get('name')] += 1
+                    else:
+                        key = (part.get('name'), out_text)
+                        inp = json.dumps(st.get('input'), sort_keys=True)
+                        turn_input_errors[(key, inp)] += 1
+                    continue
                 turn_has_edit = True
                 write_edit_calls += 1
                 edit_inp = st.get('input') or {}
                 edit_path = edit_inp.get('path') or edit_inp.get('filePath') or edit_inp.get('file_path')
+                # Archived observation slice reads are ephemeral scratch paths;
+                # a real edit resets them everywhere.
+                for reads_counter, idx in ((file_reads, None), (window_reads, 0),
+                                           (turn_file_read_inputs, 0)):
+                    for k in list(reads_counter):
+                        kpath = k if idx is None else k[idx]
+                        if isinstance(kpath, str) and (
+                                kpath.startswith('/tmp/hb-')
+                                or kpath.startswith('/private/tmp/hb-')):
+                            reads_counter.pop(k, None)
                 if edit_path:
                     file_reads.pop(edit_path, None)
                     for wkey in [k for k in window_reads if k[0] == edit_path]:
@@ -775,12 +993,18 @@ def violation(m, budget, max_steps, *, model=None, upstream_mode='openrouter'):
     # the step API cost as $0 and never block as 'unpriced_model'.
     api_cost = 0.0 if local else (m.get('cost') or 0.0)
     unpriced = False if local else (bool(m.get('unpriced_model')) or m.get('cost') is None)
+    if model is not None and is_smart_tier_model(model):
+        win_read_cap, file_read_cap = 10, 24
+    elif model is not None:
+        win_read_cap, file_read_cap = 6, 16
+    else:
+        win_read_cap, file_read_cap = 4, 12
     for condition, reason in [(api_cost >= budget, 'cost_limit'), (unpriced, 'unpriced_model'),
                               (m.get('steps', 0) > max_steps, 'step_limit'),
                               (m.get('compact'), 'compaction'), (m.get('model_error'), 'model_error'),
                               (m.get('errors', 0) >= 2 or m.get('recoverable_errors', 0) >= 3, 'repeated_tool_error'),
                               (m.get('reads', 0) >= 3, 'repeated_identical_read'),
-                              (m.get('window_reads', 0) >= 4 or m.get('file_reads', 0) >= 12,
+                              (m.get('window_reads', 0) >= win_read_cap or m.get('file_reads', 0) >= file_read_cap,
                                'repeated_file_read_without_write'),
                               (m.get('reasoning_only_streak', 0) >= 4, 'reasoning_stall_no_tool_call')]:
         if condition:

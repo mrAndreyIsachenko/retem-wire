@@ -33,6 +33,7 @@ from .guards import (
     collect_python_top_symbols,
     compact_context_window,
     compact_stale_reads,
+    DEFAULT_KV_CACHE_WRITE_READ_RATIO,
     detect_duplicate_tool_calls,
     detect_edit_oscillation,
     detect_zero_edit_read_stall,
@@ -85,6 +86,50 @@ _READONLY_TOOL_NAMES = frozenset({'read', 'glob', 'grep', 'list', 'ls', 'webfetc
 #: Mutating / final-answer tools that keep a narrowed tool set useful.
 _MUTATING_TOOL_NAMES = frozenset({'edit', 'write', 'multiedit', 'harness_multiedit',
                                   'harness_apply_patch', 'submit'})
+
+
+def _endpoint_kind_for(path: str) -> str | None:
+    """Classify a request path as the chat-completions or responses endpoint."""
+    stripped = (path or '').rstrip('/')
+    if stripped.endswith('/chat/completions'):
+        return 'chat'
+    if stripped.endswith('/responses'):
+        return 'responses'
+    return None
+
+
+_COMPACTION_PROMPT_RE = re.compile(
+    r'\b(?:summarize|summary of|compaction|compact the conversation|'
+    r'context handoff|handoff summary)\b', re.IGNORECASE)
+
+
+def _is_compaction_summary_request(payload, path: str, headers) -> bool:
+    """True for compaction / handoff summary requests on a chat-style endpoint."""
+    endpoint_kind = _endpoint_kind_for(path)
+    if endpoint_kind not in ('chat', 'responses'):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('tools') or 'response_format' in payload:
+        return False
+    if endpoint_kind == 'chat':
+        items = payload.get('messages')
+    else:
+        items = payload.get('input')
+        if not isinstance(items, list):
+            return False
+    if not isinstance(items, list) or len(items) < 3:
+        return False
+    if str(headers.get('X-Harness-Compaction') or '').strip() == '1':
+        return True
+    last = items[-1] if items else None
+    if not isinstance(last, dict):
+        return False
+    content = last.get('content')
+    if isinstance(content, list):
+        content = ' '.join(
+            part.get('text', '') for part in content if isinstance(part, dict))
+    return bool(_COMPACTION_PROMPT_RE.search(str(content or '')))
 
 
 def strip_provider_dollar_keys(obj):
@@ -153,6 +198,7 @@ def _payload_has_exec_tool(payload):
 _STATIC_FILE_WORKER_TOOLS = frozenset({
     'read', 'edit', 'write', 'multiedit', 'apply_patch', 'grep', 'glob',
     'ls', 'list', 'todowrite', 'todoread', 'skill', 'question', 'lsp',
+    'harness_multiedit', 'harness_apply_patch', 'submit',
 })
 
 
@@ -182,7 +228,8 @@ def _payload_is_static_file_worker_only(payload) -> bool:
 
 
 #: Tool names whose arguments may carry file contents (and thus PHI).
-_EDIT_TOOL_NAMES = frozenset({'edit', 'write', 'multiedit', 'apply_patch'})
+_EDIT_TOOL_NAMES = frozenset({'edit', 'write', 'multiedit', 'apply_patch',
+                               'harness_multiedit', 'harness_apply_patch'})
 #: Argument keys holding a target file path.
 _PATH_ARG_KEYS = ('filePath', 'file_path', 'path')
 #: patchText header lines naming a target file.
@@ -328,30 +375,68 @@ def _narrow_tools_to_mutations_only(payload: dict) -> list[str]:
 OPENROUTER_UPSTREAM = 'https://openrouter.ai/api/v1'
 GEN_ID_RE = re.compile(rb'"id"\s*:\s*"(gen-[A-Za-z0-9_-]+)"')
 STREAM_COST_RE = re.compile(rb'"usage"\s*:\s*\{[^{}]*"cost"\s*:\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)')
-PROMPT_TOKENS_RE = re.compile(rb'"prompt_tokens"\s*:\s*(\d+)')
-COMPLETION_TOKENS_RE = re.compile(rb'"completion_tokens"\s*:\s*(\d+)')
+PROMPT_TOKENS_RE = re.compile(rb'"(?:prompt_tokens|input_tokens)"\s*:\s*(\d+)')
+COMPLETION_TOKENS_RE = re.compile(rb'"(?:completion_tokens|output_tokens)"\s*:\s*(\d+)')
+
+_DEFAULT_LATENCY_THRESHOLD_SECONDS = 25.0
 PROVIDER_LATENCY_THRESHOLD_SECONDS = 25.0
+_DEFAULT_TTFT_TIMEOUT_SECONDS = 20.0
+PROVIDER_TTFT_TIMEOUT_SECONDS = 20.0
+_DEFAULT_STREAM_DURATION_THRESHOLD_SECONDS = 60.0
+PROVIDER_STREAM_DURATION_THRESHOLD_SECONDS = 60.0
+_DEFAULT_MIN_STREAM_TOK_PER_SEC = 8.0
+PROVIDER_MIN_STREAM_TOK_PER_SEC = 8.0
+_DEFAULT_MAX_STREAM_SECONDS = 95.0
+PROVIDER_MAX_STREAM_SECONDS = 95.0
+
+
+def _dual_patch_value(const_name, default):
+    """Dual-patch precedence for tunable thresholds.
+
+    If the harness.proxy global was overridden from its default, use it.
+    Otherwise, if the legacy opencode_guard module carries a non-default
+    value, prefer that (old tests monkeypatch the guard module).
+    Otherwise fall back to the harness.proxy global.
+    """
+    current = globals().get(const_name, default)
+    if current != default:
+        return current
+    og = sys.modules.get('opencode_guard')
+    if og is not None:
+        og_val = getattr(og, const_name, default)
+        if og_val != default:
+            return og_val
+    return current
 
 
 def _effective_latency_threshold():
-    """Prefer the guard module's threshold so tests monkeypatching
-    opencode_guard.PROVIDER_LATENCY_THRESHOLD_SECONDS take effect."""
-    og = sys.modules.get('opencode_guard')
-    if og is not None and hasattr(og, 'PROVIDER_LATENCY_THRESHOLD_SECONDS'):
-        return og.PROVIDER_LATENCY_THRESHOLD_SECONDS
-    return PROVIDER_LATENCY_THRESHOLD_SECONDS
-
-
-PROVIDER_TTFT_TIMEOUT_SECONDS = 20.0
+    """Effective TTFT latency threshold, honoring both patch targets."""
+    return _dual_patch_value('PROVIDER_LATENCY_THRESHOLD_SECONDS',
+                             _DEFAULT_LATENCY_THRESHOLD_SECONDS)
 
 
 def _effective_ttft_timeout():
-    """Prefer the guard module's TTFT timeout so tests monkeypatching
-    opencode_guard.PROVIDER_TTFT_TIMEOUT_SECONDS take effect."""
-    og = sys.modules.get('opencode_guard')
-    if og is not None and hasattr(og, 'PROVIDER_TTFT_TIMEOUT_SECONDS'):
-        return og.PROVIDER_TTFT_TIMEOUT_SECONDS
-    return PROVIDER_TTFT_TIMEOUT_SECONDS
+    """Effective TTFT timeout, honoring both patch targets."""
+    return _dual_patch_value('PROVIDER_TTFT_TIMEOUT_SECONDS',
+                             _DEFAULT_TTFT_TIMEOUT_SECONDS)
+
+
+def _effective_stream_duration_threshold():
+    """Effective minimum stream duration before throughput checks."""
+    return _dual_patch_value('PROVIDER_STREAM_DURATION_THRESHOLD_SECONDS',
+                             _DEFAULT_STREAM_DURATION_THRESHOLD_SECONDS)
+
+
+def _effective_min_stream_tps():
+    """Effective minimum tokens-per-second for a healthy stream."""
+    return _dual_patch_value('PROVIDER_MIN_STREAM_TOK_PER_SEC',
+                             _DEFAULT_MIN_STREAM_TOK_PER_SEC)
+
+
+def _effective_max_stream_seconds():
+    """Effective hard wall-clock cap for a single SSE stream."""
+    return _dual_patch_value('PROVIDER_MAX_STREAM_SECONDS',
+                             _DEFAULT_MAX_STREAM_SECONDS)
 
 
 class GuardError(Exception):
@@ -373,7 +458,8 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                  sml_results_dir: str | Path | None = None,
                  max_steps: int | None = None,
                  read_only_files: Iterable[str] | None = None,
-                 sql_unique_keys: Mapping[str, Collection[str]] | None = None):
+                 sql_unique_keys: Mapping[str, Collection[str]] | None = None,
+                 observation_archive_dir: str | Path | None = None):
         self.gate = gate
         self.upstream_url = upstream_url.rstrip('/')
         self.request_timeout = request_timeout
@@ -416,6 +502,9 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         self.tracer = tracer if tracer is not None else HarnessTracer()
         self.stop_event = threading.Event()
         self._lock = threading.Lock()
+        self.observation_archive_dir = (Path(observation_archive_dir)
+                                        if observation_archive_dir is not None else None)
+        self._session_tools_prefix: dict[tuple[str, str], list] = {}
         self._turn_count = 0
         self._dispatched = []
         self._blocked = []
@@ -453,6 +542,8 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         with self._lock:
             self._turn_count = 0
             self._blocked_reason = None
+            self.stop_event.clear()
+            self._session_tools_prefix.clear()
             self._rejected_fanout_sql_hashes.clear()
             if max_steps is not None:
                 self.max_steps = max_steps
@@ -660,6 +751,11 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 payload = json.loads(body)
             except (UnicodeDecodeError, ValueError):
                 payload = None
+            endpoint_kind = _endpoint_kind_for(self.path)
+            early_raw_model = (payload.get('model')
+                               if isinstance(payload, dict) and isinstance(payload.get('model'), str)
+                               and payload.get('model') else self.server.default_model)
+            early_model_key = _canonical_model_key(early_raw_model)
             if isinstance(payload, dict):
                 # Strip provider ``$``-prefixed metadata keys from the outgoing
                 # payload (including JSON ``tool_calls[].function.arguments``).
@@ -667,7 +763,23 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 # H-1: strip conflicting bundled patch tools BEFORE serializing,
                 # so the forwarded ``body`` actually reflects the removal.
                 _strip_conflicting_builtin_patch_tools(payload)
+                # H-99: remember the tools prefix so a later compaction/summary
+                # request can restore it without losing the provider tools spec.
+                if (endpoint_kind in ('chat', 'responses') and early_model_key
+                        and isinstance(payload.get('tools'), list) and payload['tools']):
+                    with self.server._lock:
+                        self.server._session_tools_prefix[(endpoint_kind, early_model_key)] = \
+                            json.loads(json.dumps(payload['tools']))
                 body = json.dumps(payload).encode('utf-8')
+            is_compaction = (isinstance(payload, dict)
+                             and _is_compaction_summary_request(payload, self.path, self.headers))
+            cached_compaction_tools = None
+            if is_compaction and endpoint_kind and early_model_key:
+                with self.server._lock:
+                    cached_compaction_tools = self.server._session_tools_prefix.get(
+                        (endpoint_kind, early_model_key))
+            effective_archive_dir = (getattr(self.server, 'observation_archive_dir', None)
+                                     if self.server.enforce_egress_guard else None)
             if self.server.enforce_egress_guard:
                 # H-6: fail closed. Malformed/non-object JSON must never pass
                 # through when the egress guard is active.
@@ -695,15 +807,71 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     except OSError:
                         pass
                     return
-                # H-81(b): automatic pre-compaction pass for oversized payloads
-                # so the egress guard can reject genuine policy violations
-                # instead of raw context-window size.
+                # H-81(b) / H-99: evaluate secret/PHI/model/key policy on the
+                # UNCOMPACTED payload before archiving or compacting anything, so
+                # a genuine violation is rejected and never written to disk.
                 def _serialized_size() -> int:
                     try:
                         return len(json.dumps(payload, separators=(',', ':')).encode('utf-8'))
                     except (TypeError, ValueError):
                         return 0
 
+                # A compaction request may have dropped its tools; use the cached
+                # tools prefix for static-worker / scoped-PHI classification.
+                egress_view = ({**payload, 'tools': cached_compaction_tools}
+                               if (is_compaction and cached_compaction_tools) else payload)
+                is_static_worker = (not self.server.enforce_readonly_sql
+                                    and bool(self.server.allowed_files)
+                                    and _payload_is_static_file_worker_only(egress_view))
+                if self.server.enforce_readonly_sql:
+                    # SQL/runtime access can surface live data: no scoped PHI
+                    # canaries are allowed through.
+                    allowed_phi = frozenset()
+                elif is_static_worker:
+                    allowed_phi = (set(self.server.baseline_phi_tokens)
+                                   | set(collect_baseline_phi_tokens(self.server.allowed_files))
+                                   | set(_extract_allowed_edit_phi_tokens(
+                                       egress_view, self.server.allowed_files)))
+                else:
+                    # Payloads without a pure static-tool set (including plain
+                    # no-tool chat turns) may still echo baseline PHI already
+                    # present in protected files, but nothing beyond it.
+                    allowed_phi = set(self.server.baseline_phi_tokens)
+                egress_violations = check_egress_payload(
+                    payload,
+                    allowed_models=self.server.allowed_models,
+                    allowed_phi_tokens=allowed_phi,
+                    max_payload_bytes=None,
+                    enforce_phi_canaries=True,
+                )
+                if egress_violations:
+                    with self.server._lock:
+                        blocked_item = {'time': time.time(), 'reason': 'egress_guard_blocked',
+                                        'path': self.path, 'violations': egress_violations}
+                        if task_id is not None:
+                            blocked_item['task_id'] = task_id
+                        self.server._blocked.append(blocked_item)
+                        if self.server._blocked_reason is None:
+                            self.server._blocked_reason = 'egress_guard_blocked'
+                    self.server.tracer.record_span('guard.egress_guard', kind='GUARDRAIL', status='ERROR',
+                                                   attributes={'guardrail.name': 'egress_guard',
+                                                               'guardrail.triggered': True,
+                                                               'guardrail.errors': '; '.join(egress_violations)})
+                    err_payload = json.dumps({'error': {'message': f"egress_guard_blocked: {'; '.join(egress_violations)}",
+                                                        'type': 'egress_guard_blocked', 'code': 400,
+                                                        'violations': egress_violations}}).encode('utf-8')
+                    self.send_response(400)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(err_payload)))
+                    self.send_header('Connection', 'close')
+                    self.end_headers()
+                    try:
+                        self.wfile.write(err_payload)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+                # Only after policy passes: archive/compact oversized payloads.
                 if _serialized_size() > EGRESS_COMPACT_TRIGGER_BYTES:
                     if isinstance(payload.get('messages'), list):
                         payload['messages'], _ = strip_stale_reasoning_blocks(
@@ -717,36 +885,17 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             protected_files=self.server.allowed_files,
                         )
                     enforce_context_budget(payload, max_tokens=16_000,
-                                           protected_files=self.server.allowed_files)
+                                           protected_files=self.server.allowed_files,
+                                           archive_dir=effective_archive_dir)
                     if _serialized_size() > EGRESS_COMPACT_TRIGGER_BYTES:
                         enforce_context_budget(payload, max_tokens=8_000,
-                                               protected_files=self.server.allowed_files)
+                                               protected_files=self.server.allowed_files,
+                                               archive_dir=effective_archive_dir)
                     body = json.dumps(payload).encode('utf-8')
-                is_static_worker = (not self.server.enforce_readonly_sql
-                                    and bool(self.server.allowed_files)
-                                    and _payload_is_static_file_worker_only(payload))
-                if self.server.enforce_readonly_sql:
-                    # SQL/runtime access can surface live data: no scoped PHI
-                    # canaries are allowed through.
-                    allowed_phi = frozenset()
-                elif is_static_worker:
-                    allowed_phi = (set(self.server.baseline_phi_tokens)
-                                   | set(collect_baseline_phi_tokens(self.server.allowed_files))
-                                   | set(_extract_allowed_edit_phi_tokens(
-                                       payload, self.server.allowed_files)))
-                else:
-                    # Payloads without a pure static-tool set (including plain
-                    # no-tool chat turns) may still echo baseline PHI already
-                    # present in protected files, but nothing beyond it.
-                    allowed_phi = set(self.server.baseline_phi_tokens)
-                egress_violations = check_egress_payload(
-                    payload,
-                    allowed_models=self.server.allowed_models,
-                    allowed_phi_tokens=allowed_phi,
-                    max_payload_bytes=MAX_EGRESS_PAYLOAD_BYTES,
-                    enforce_phi_canaries=True,
-                )
-                if egress_violations:
+                sz = _serialized_size()
+                if sz > MAX_EGRESS_PAYLOAD_BYTES:
+                    egress_violations = [
+                        f'payload size {sz} bytes exceeds max_payload_bytes {MAX_EGRESS_PAYLOAD_BYTES}']
                     with self.server._lock:
                         blocked_item = {'time': time.time(), 'reason': 'egress_guard_blocked',
                                         'path': self.path, 'violations': egress_violations}
@@ -784,10 +933,16 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 if sml_request_id is not None:
                     entry['sml_request_id'] = sml_request_id
                 self.server._dispatched.append(entry)
-            if self.path.rstrip('/').endswith(('/chat/completions', '/responses')):
+            raw_max_steps = self.headers.get('X-Harness-Max-Steps')
+            try:
+                effective_max_steps = int(raw_max_steps) if raw_max_steps else self.server.max_steps
+            except (TypeError, ValueError):
+                effective_max_steps = self.server.max_steps
+            if endpoint_kind is not None:
                 with self.server._lock:
-                    self.server._turn_count += 1
-                    turn_index = self.server._turn_count
+                    if not is_compaction:
+                        self.server._turn_count += 1
+                    turn_index = max(1, self.server._turn_count)
             else:
                 turn_index = 1
             messages = payload.get('messages') if isinstance(payload, dict) else None
@@ -815,165 +970,170 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                                                'guardrail.errors': '; '.join(sql_errors),
                                                                'harness.turn_index': turn_index})
             effective_reasoning_max_tokens = self.server.reasoning_max_tokens
-            if turn_index >= 2:
-                syntax_errors = (check_allowed_files_syntax(self.server.allowed_files,
-                                                            baseline_symbols=self.server.baseline_symbols)
-                                 if self.server.allowed_files else [])
-                if syntax_errors:
-                    notices.append(' '.join(f'[AST PREFLIGHT ERROR: {err} — fix before finishing]'
-                                            for err in syntax_errors))
-                    self.server.tracer.record_span('guard.ast_preflight', kind='GUARDRAIL', status='ERROR',
-                                                   attributes={'guardrail.name': 'ast_preflight',
-                                                               'guardrail.triggered': True,
-                                                               'guardrail.errors': '; '.join(syntax_errors),
-                                                               'harness.turn_index': turn_index})
-                if isinstance(messages, list) and (loop_warnings := detect_duplicate_tool_calls(messages)):
-                    notices.append(' '.join(f'[GUARD LOOP WARNING: {w} — change target lines/arguments or finish]'
-                                            for w in loop_warnings))
-                    self.server.tracer.record_span('guard.duplicate_tool_loop', kind='GUARDRAIL', status='ERROR',
-                                                   attributes={'guardrail.name': 'duplicate_tool_loop',
-                                                               'guardrail.triggered': True,
-                                                               'guardrail.warnings': '; '.join(loop_warnings),
-                                                               'harness.turn_index': turn_index})
-                if isinstance(messages, list):
-                    cot_warnings = check_cot_and_slop_integrity(messages)
-                    if cot_warnings:
-                        notices.append(' '.join(cot_warnings))
-                        with self.server._lock:
-                            self.server._cot_slop_warnings += len(cot_warnings)
-                        self.server.tracer.record_span('guard.cot_slop_integrity', kind='GUARDRAIL', status='ERROR',
-                                                       attributes={'guardrail.name': 'cot_slop_integrity',
-                                                                   'guardrail.type': 'cot_slop_integrity',
+            if not is_compaction:
+                if turn_index >= 2:
+                    syntax_errors = (check_allowed_files_syntax(self.server.allowed_files,
+                                                                baseline_symbols=self.server.baseline_symbols)
+                                     if self.server.allowed_files else [])
+                    if syntax_errors:
+                        notices.append(' '.join(f'[AST PREFLIGHT ERROR: {err} — fix before finishing]'
+                                                for err in syntax_errors))
+                        self.server.tracer.record_span('guard.ast_preflight', kind='GUARDRAIL', status='ERROR',
+                                                       attributes={'guardrail.name': 'ast_preflight',
                                                                    'guardrail.triggered': True,
-                                                                   'guardrail.warnings': '; '.join(cot_warnings),
+                                                                   'guardrail.errors': '; '.join(syntax_errors),
                                                                    'harness.turn_index': turn_index})
-            # H-32: edit-oscillation / untested-edit plateau guard.
-            if isinstance(messages, list):
-                osc = detect_edit_oscillation(messages,
-                                              has_exec_tool=_payload_has_exec_tool(payload))
-                if osc:
-                    notices.append(
-                        f"[HARNESS PLATEAU GUARD: you are oscillating on {osc['file']} "
-                        f"({osc['reason']}) — re-read the target section once to verify exact "
-                        f"file contents, rethink the root cause, and never claim edits are "
-                        f"applied unless verified on disk]")
-                    self.server.tracer.record_span('guard.edit_oscillation', kind='GUARDRAIL', status='ERROR',
-                                                   attributes={'guardrail.name': 'edit_oscillation',
-                                                               'guardrail.triggered': True,
-                                                               'guardrail.file': osc['file'],
-                                                               'guardrail.reason': osc['reason'],
-                                                               'harness.turn_index': turn_index})
-            # H-87: zero-edit read-stall force-edit deadline nudge.
-            if turn_index >= 3 and isinstance(messages, list):
-                if stall := detect_zero_edit_read_stall(messages, min_read_turns=3):
-                    notices.append(
-                        f"[HARNESS FORCE-EDIT DEADLINE: {stall['read_calls']} reads completed "
-                        f"with 0 edits. Stop reading and apply your best edit NOW.]")
-                    self.server.tracer.record_span('guard.zero_edit_stall_nudge', kind='GUARDRAIL',
-                                                   attributes={'guardrail.name': 'zero_edit_stall_nudge',
-                                                               'guardrail.triggered': True,
-                                                               'harness.read_calls': stall['read_calls'],
-                                                               'harness.turn_index': turn_index})
-                    effective_reasoning_max_tokens = min(
-                        int(self.server.reasoning_max_tokens or 1024), 1024)
-            # Last step / hard read-stall: drop read-only exploration tools so
-            # the model can only mutate or submit.
-            raw_max_steps = self.headers.get('X-Harness-Max-Steps')
-            try:
-                effective_max_steps = int(raw_max_steps) if raw_max_steps else self.server.max_steps
-            except (TypeError, ValueError):
-                effective_max_steps = self.server.max_steps
-            hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=5)
-                          if isinstance(messages, list) else None)
-            narrow_tools = False
-            if effective_max_steps is not None and turn_index >= max(1, effective_max_steps):
-                narrow_tools = True
-            elif hard_stall is not None:
-                narrow_tools = True
-            if narrow_tools and isinstance(payload, dict):
-                removed_tools = _narrow_tools_to_mutations_only(payload)
-                if removed_tools:
-                    notices.append('[HARNESS TOOL NARROWING: last step / read stall — read-only tools %s removed; finish with an edit or submit]'
-                                   % ', '.join(removed_tools))
-                    self.server.tracer.record_span(
-                        'guard.last_turn_tool_narrowing', kind='GUARDRAIL', status='OK',
-                        attributes={'guardrail.name': 'last_turn_tool_narrowing',
-                                    'guardrail.removed_tools': ', '.join(removed_tools),
-                                    'harness.turn_index': turn_index})
-                    body = json.dumps(payload).encode('utf-8')
-            if notices and messages:
-                last = messages[-1]
-                if isinstance(last, dict):
-                    notice = '\n' + '\n'.join(notices)
-                    content = last.get('content')
-                    if isinstance(content, list):
-                        content.append({'type': 'text', 'text': notice})
-                    else:
-                        last['content'] = (content if isinstance(content, str) else '') + notice
-                    body = json.dumps(payload).encode('utf-8')
-            # H-17: inject recovery hints on trailing edit-target mismatch results.
-            if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
-                new_msgs, hints_injected = inject_edit_failure_hints(payload['messages'])
-                if hints_injected > 0:
-                    payload['messages'] = new_msgs
-                    with self.server._lock:
-                        self.server._edit_hints_injected += hints_injected
-                    body = json.dumps(payload).encode('utf-8')
-                    self.server.tracer.record_span(
-                        'guard.edit_failure_hint',
-                        kind='GUARDRAIL',
-                        attributes={
-                            'guardrail.name': 'edit_failure_hint',
-                            'guardrail.triggered': True,
-                            'harness.edit_hints_injected': hints_injected,
-                            'harness.turn_index': turn_index,
-                        },
+                    if isinstance(messages, list) and (loop_warnings := detect_duplicate_tool_calls(messages)):
+                        notices.append(' '.join(f'[GUARD LOOP WARNING: {w} — change target lines/arguments or finish]'
+                                                for w in loop_warnings))
+                        self.server.tracer.record_span('guard.duplicate_tool_loop', kind='GUARDRAIL', status='ERROR',
+                                                       attributes={'guardrail.name': 'duplicate_tool_loop',
+                                                                   'guardrail.triggered': True,
+                                                                   'guardrail.warnings': '; '.join(loop_warnings),
+                                                                   'harness.turn_index': turn_index})
+                    if isinstance(messages, list):
+                        cot_warnings = check_cot_and_slop_integrity(messages)
+                        if cot_warnings:
+                            notices.append(' '.join(cot_warnings))
+                            with self.server._lock:
+                                self.server._cot_slop_warnings += len(cot_warnings)
+                            self.server.tracer.record_span('guard.cot_slop_integrity', kind='GUARDRAIL', status='ERROR',
+                                                           attributes={'guardrail.name': 'cot_slop_integrity',
+                                                                       'guardrail.type': 'cot_slop_integrity',
+                                                                       'guardrail.triggered': True,
+                                                                       'guardrail.warnings': '; '.join(cot_warnings),
+                                                                       'harness.turn_index': turn_index})
+                # H-32: edit-oscillation / untested-edit plateau guard.
+                if isinstance(messages, list):
+                    osc = detect_edit_oscillation(messages,
+                                                  has_exec_tool=_payload_has_exec_tool(payload))
+                    if osc:
+                        notices.append(
+                            f"[HARNESS PLATEAU GUARD: you are oscillating on {osc['file']} "
+                            f"({osc['reason']}) — re-read the target section once to verify exact "
+                            f"file contents, rethink the root cause, and never claim edits are "
+                            f"applied unless verified on disk]")
+                        self.server.tracer.record_span('guard.edit_oscillation', kind='GUARDRAIL', status='ERROR',
+                                                       attributes={'guardrail.name': 'edit_oscillation',
+                                                                   'guardrail.triggered': True,
+                                                                   'guardrail.file': osc['file'],
+                                                                   'guardrail.reason': osc['reason'],
+                                                                   'harness.turn_index': turn_index})
+                # H-87: zero-edit read-stall force-edit deadline nudge.
+                if turn_index >= 3 and isinstance(messages, list):
+                    if stall := detect_zero_edit_read_stall(messages, min_read_turns=3):
+                        notices.append(
+                            f"[HARNESS FORCE-EDIT DEADLINE: {stall['read_calls']} reads completed "
+                            f"with 0 edits. Stop reading and apply your best edit NOW.]")
+                        self.server.tracer.record_span('guard.zero_edit_stall_nudge', kind='GUARDRAIL',
+                                                       attributes={'guardrail.name': 'zero_edit_stall_nudge',
+                                                                   'guardrail.triggered': True,
+                                                                   'harness.read_calls': stall['read_calls'],
+                                                                   'harness.turn_index': turn_index})
+                        effective_reasoning_max_tokens = min(
+                            int(self.server.reasoning_max_tokens or 1024), 1024)
+                # Last step / hard read-stall: drop read-only exploration tools so
+                # the model can only mutate or submit.
+                hard_stall = (detect_zero_edit_read_stall(messages, min_read_turns=5)
+                              if isinstance(messages, list) else None)
+                narrow_tools = False
+                if effective_max_steps is not None and turn_index >= max(1, effective_max_steps):
+                    narrow_tools = True
+                elif hard_stall is not None:
+                    narrow_tools = True
+                if narrow_tools and isinstance(payload, dict):
+                    removed_tools = _narrow_tools_to_mutations_only(payload)
+                    if removed_tools:
+                        notices.append('[HARNESS TOOL NARROWING: last step / read stall — read-only tools %s removed; finish with an edit or submit]'
+                                       % ', '.join(removed_tools))
+                        self.server.tracer.record_span(
+                            'guard.last_turn_tool_narrowing', kind='GUARDRAIL', status='OK',
+                            attributes={'guardrail.name': 'last_turn_tool_narrowing',
+                                        'guardrail.removed_tools': ', '.join(removed_tools),
+                                        'harness.turn_index': turn_index})
+                        body = json.dumps(payload).encode('utf-8')
+                if notices and messages:
+                    last = messages[-1]
+                    if isinstance(last, dict):
+                        notice = '\n' + '\n'.join(notices)
+                        content = last.get('content')
+                        if isinstance(content, list):
+                            content.append({'type': 'text', 'text': notice})
+                        else:
+                            last['content'] = (content if isinstance(content, str) else '') + notice
+                        body = json.dumps(payload).encode('utf-8')
+                # H-17: inject recovery hints on trailing edit-target mismatch results.
+                if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
+                    new_msgs, hints_injected = inject_edit_failure_hints(payload['messages'])
+                    if hints_injected > 0:
+                        payload['messages'] = new_msgs
+                        with self.server._lock:
+                            self.server._edit_hints_injected += hints_injected
+                        body = json.dumps(payload).encode('utf-8')
+                        self.server.tracer.record_span(
+                            'guard.edit_failure_hint',
+                            kind='GUARDRAIL',
+                            attributes={
+                                'guardrail.name': 'edit_failure_hint',
+                                'guardrail.triggered': True,
+                                'harness.edit_hints_injected': hints_injected,
+                                'harness.turn_index': turn_index,
+                            },
+                        )
+                # H-21: inject read-guard hints (permission denied / read budget).
+                if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
+                    new_msgs, read_hints = inject_read_guard_hints(payload['messages'])
+                    if read_hints > 0:
+                        payload['messages'] = new_msgs
+                        body = json.dumps(payload).encode('utf-8')
+                        self.server.tracer.record_span(
+                            'guard.read_guard_hint',
+                            kind='GUARDRAIL',
+                            attributes={
+                                'guardrail.name': 'read_guard_hint',
+                                'guardrail.triggered': True,
+                                'harness.read_hints_injected': read_hints,
+                                'harness.turn_index': turn_index,
+                            },
+                        )
+                # H-30: only on epoch turns (turn_index >= 6, every 3rd turn) and
+                # only when the rewrite saves enough characters to justify busting
+                # the upstream KV-cache prefix; minor re-reads stay untouched so
+                # cached prefixes remain valid on intermediate turns.
+                if (
+                    turn_index >= 6
+                    and turn_index % 3 == 0
+                    and isinstance(payload, dict)
+                    and isinstance(payload.get('messages'), list)
+                ):
+                    new_msgs, compacted = compact_stale_reads(
+                        payload['messages'], turn_index=turn_index, min_total_saved_chars=2400,
+                        protected_files=self.server.allowed_files,
+                        remaining_turns=(max(0, effective_max_steps - turn_index)
+                                         if effective_max_steps is not None else None),
+                        cache_write_read_ratio=(1.0 if self.server.upstream_mode in ('vllm', 'llamacpp')
+                                                else DEFAULT_KV_CACHE_WRITE_READ_RATIO),
                     )
-            # H-21: inject read-guard hints (permission denied / read budget).
-            if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
-                new_msgs, read_hints = inject_read_guard_hints(payload['messages'])
-                if read_hints > 0:
-                    payload['messages'] = new_msgs
-                    body = json.dumps(payload).encode('utf-8')
-                    self.server.tracer.record_span(
-                        'guard.read_guard_hint',
-                        kind='GUARDRAIL',
-                        attributes={
-                            'guardrail.name': 'read_guard_hint',
-                            'guardrail.triggered': True,
-                            'harness.read_hints_injected': read_hints,
-                            'harness.turn_index': turn_index,
-                        },
-                    )
-            # H-30: only on epoch turns (turn_index >= 6, every 3rd turn) and
-            # only when the rewrite saves enough characters to justify busting
-            # the upstream KV-cache prefix; minor re-reads stay untouched so
-            # cached prefixes remain valid on intermediate turns.
-            if (
-                turn_index >= 6
-                and turn_index % 3 == 0
-                and isinstance(payload, dict)
-                and isinstance(payload.get('messages'), list)
-            ):
-                new_msgs, compacted = compact_stale_reads(
-                    payload['messages'], turn_index=turn_index, min_total_saved_chars=2400,
-                    protected_files=self.server.allowed_files,
-                )
-                if compacted > 0:
-                    payload['messages'] = new_msgs
-                    with self.server._lock:
-                        self.server._compacted_reads += compacted
-                    body = json.dumps(payload).encode('utf-8')
-                    self.server.tracer.record_span('guard.stale_read_compaction', kind='GUARDRAIL',
-                                                   attributes={'guardrail.name': 'stale_read_compaction',
-                                                               'guardrail.triggered': True,
-                                                               'harness.compacted_count': compacted,
-                                                               'harness.turn_index': turn_index})
+                    if compacted > 0:
+                        payload['messages'] = new_msgs
+                        with self.server._lock:
+                            self.server._compacted_reads += compacted
+                        body = json.dumps(payload).encode('utf-8')
+                        self.server.tracer.record_span('guard.stale_read_compaction', kind='GUARDRAIL',
+                                                       attributes={'guardrail.name': 'stale_read_compaction',
+                                                                   'guardrail.triggered': True,
+                                                                   'harness.compacted_count': compacted,
+                                                                   'harness.turn_index': turn_index})
+            if is_compaction and cached_compaction_tools:
+                payload['tools'] = json.loads(json.dumps(cached_compaction_tools))
+                payload['tool_choice'] = 'none'
+                body = json.dumps(payload).encode('utf-8')
             # H-31: SWE-Pruner Lite — compact bloated test/traceback tool
             # outputs before the context-budget compaction runs, so oversized
             # pytest dumps never reach the upstream prompt.
             if isinstance(payload, dict) and isinstance(payload.get('messages'), list):
-                pruned_msgs, pruned_count = prune_noisy_tool_outputs(payload['messages'])
+                pruned_msgs, pruned_count = prune_noisy_tool_outputs(
+                    payload['messages'], archive_dir=effective_archive_dir)
                 if pruned_count > 0:
                     payload['messages'] = pruned_msgs
                     body = json.dumps(payload).encode('utf-8')
@@ -995,6 +1155,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 new_msgs, stats = compact_context_window(
                     payload['messages'], max_context_tokens=self.server.max_context_tokens,
                     protected_files=self.server.allowed_files,
+                    archive_dir=effective_archive_dir,
                 )
                 if stats['truncated_messages'] > 0:
                     payload['messages'] = new_msgs
@@ -1035,7 +1196,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                           degraded_providers=degraded_snapshot,
                                           sticky_provider=sticky_snapshot,
                                           upstream_mode=self.server.upstream_mode,
-                                          fallback_teacher_model=self.server.fallback_teacher_model)
+                                          fallback_teacher_model=self.server.fallback_teacher_model,
+                                          allow_escalation=not is_compaction)
             front_provider = None
             routed_model = self.server.default_model or ''
             applied_reasoning_max_tokens = None
@@ -1105,6 +1267,9 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
         is_sse = False
         preflight_chunks: list[bytes] = []
         first_byte_elapsed = 0.0
+        stream_start = 0.0
+        streamed_delta_chars = 0
+        sse_delta_chunks = 0
         try:
             for attempt in range(2):
                 try:
@@ -1231,7 +1396,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     degraded_providers=degraded_snapshot,
                                     sticky_provider=None,
                                     upstream_mode=self.server.upstream_mode,
-                                    fallback_teacher_model=self.server.fallback_teacher_model)
+                                    fallback_teacher_model=self.server.fallback_teacher_model,
+                                    allow_escalation=not is_compaction)
                                 next_provider = None
                                 ignored_slugs = set()
                                 try:
@@ -1287,8 +1453,6 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 if entry is not None:
                     with self.server._lock:
                         entry['http_status'] = status
-                if status == 200 and degraded_provider[0] and first_byte_elapsed <= _effective_latency_threshold():
-                    _record_healthy_sticky(degraded_provider[0])
                 self.send_response(status)
                 if ctype:
                     self.send_header('Content-Type', ctype)
@@ -1304,9 +1468,50 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 non_sse_chunks = [] if (entry is not None and not is_sse) else None
                 non_sse_bytes = 0
 
+                def _accumulate_sse_delta(obj):
+                    """Estimate streamed generation size from SSE deltas.
+
+                    Used when the upstream never sends a usage block: sum
+                    visible string fields across delta shapes for both the
+                    chat/completions and responses endpoints.
+                    """
+                    nonlocal streamed_delta_chars, sse_delta_chunks
+                    if not isinstance(obj, dict):
+                        return
+                    added = 0
+                    responses_delta = obj.get('delta')
+                    if isinstance(responses_delta, str):
+                        added += len(responses_delta)
+                    choices = obj.get('choices')
+                    if isinstance(choices, list):
+                        for ch in choices:
+                            if not isinstance(ch, dict):
+                                continue
+                            delta = ch.get('delta')
+                            if not isinstance(delta, dict):
+                                continue
+                            for field in ('content', 'reasoning', 'reasoning_content'):
+                                val = delta.get(field)
+                                if isinstance(val, str):
+                                    added += len(val)
+                            calls = delta.get('tool_calls')
+                            if isinstance(calls, list):
+                                for call in calls:
+                                    if not isinstance(call, dict):
+                                        continue
+                                    fn = call.get('function')
+                                    if isinstance(fn, dict):
+                                        args = fn.get('arguments')
+                                        if isinstance(args, str):
+                                            added += len(args)
+                    if added:
+                        streamed_delta_chars += added
+                        sse_delta_chunks += 1
+
                 def _apply_usage_obj(obj):
                     if not isinstance(obj, dict):
                         return
+                    _accumulate_sse_delta(obj)
                     gen_id = obj.get('id')
                     prov = obj.get('provider') or obj.get('provider_name')
                     if isinstance(prov, str) and prov and not hdr_provider:
@@ -1317,7 +1522,11 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             entry['generation_id'] = gen_id
                         if isinstance(usage, dict):
                             pt = usage.get('prompt_tokens')
+                            if pt is None:
+                                pt = usage.get('input_tokens')
                             ct = usage.get('completion_tokens')
+                            if ct is None:
+                                ct = usage.get('output_tokens')
                             cost = usage.get('cost')
                             if isinstance(pt, (int, float)):
                                 entry['prompt_tokens'] = int(pt)
@@ -1344,7 +1553,81 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 while True:
                     # Never touch resp.fp.read1 directly:
                     # decode upstream HTTP/1.1 Transfer-Encoding: chunked frames safely.
-                    chunk = resp.readline() if is_sse else resp.read(4096)
+                    if is_sse:
+                        # Hard wall-clock cap: demote slow-drip/stalled streams at
+                        # 95s, while granting healthy >=min_tps streams up to 240s.
+                        raw_cap = float(_effective_max_stream_seconds())
+                        stream_elapsed = max(0.05, time.monotonic() - stream_start)
+                        live_tokens = max(streamed_delta_chars // 4, sse_delta_chunks)
+                        if (raw_cap >= _DEFAULT_MAX_STREAM_SECONDS
+                                and live_tokens >= 64
+                                and (live_tokens / stream_elapsed) >= float(_effective_min_stream_tps())):
+                            effective_stream_cap = max(raw_cap, min(float(self.server.request_timeout), 240.0))
+                        else:
+                            effective_stream_cap = raw_cap
+                        remaining_stream = effective_stream_cap - (
+                            time.monotonic() - stream_start)
+                        if remaining_stream <= 0:
+                            if entry is not None:
+                                with self.server._lock:
+                                    entry['error'] = 'sse_stream_wall_timeout'
+                            _mark_degraded(degraded_provider[0])
+                            try:
+                                self.server.tracer.record_span(
+                                    'guard.slow_stream_demotion', kind='GUARDRAIL',
+                                    status='ERROR',
+                                    attributes={'guardrail.name': 'slow_stream_demotion',
+                                                'guardrail.triggered': True,
+                                                'llm.provider': degraded_provider[0] or '',
+                                                'harness.reason': 'sse_stream_wall_timeout'})
+                            except Exception:
+                                pass
+                            try:
+                                self.wfile.write(
+                                    b'\n\ndata: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n\n')
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                            break
+                        else:
+                            inter_chunk_timeout = min(
+                                float(self.server.request_timeout),
+                                max(float(_effective_ttft_timeout()), 30.0))
+                            try:
+                                _sock_b = getattr(getattr(getattr(resp, 'fp', None), 'raw', None),
+                                                  '_sock', None)
+                                if _sock_b is not None:
+                                    _sock_b.settimeout(max(0.05, min(inter_chunk_timeout, remaining_stream)))
+                            except Exception:
+                                pass
+                            try:
+                                chunk = resp.readline()
+                            except (TimeoutError, socket.timeout) as exc:
+                                if (time.monotonic() - stream_start) >= effective_stream_cap:
+                                    if entry is not None:
+                                        with self.server._lock:
+                                            entry['error'] = 'sse_stream_wall_timeout'
+                                    _mark_degraded(degraded_provider[0])
+                                    try:
+                                        self.server.tracer.record_span(
+                                            'guard.slow_stream_demotion', kind='GUARDRAIL',
+                                            status='ERROR',
+                                            attributes={'guardrail.name': 'slow_stream_demotion',
+                                                        'guardrail.triggered': True,
+                                                        'llm.provider': degraded_provider[0] or '',
+                                                        'harness.reason': 'sse_stream_wall_timeout'})
+                                    except Exception:
+                                        pass
+                                    try:
+                                        self.wfile.write(
+                                            b'\n\ndata: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n\n')
+                                        self.wfile.flush()
+                                    except OSError:
+                                        pass
+                                    break
+                                raise
+                    else:
+                        chunk = resp.read(4096)
                     if not chunk:
                         if non_sse_chunks:
                             try:
@@ -1425,9 +1708,29 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         if entry is not None:
                             with self.server._lock:
                                 entry['error'] = 'client_disconnected'
+                total_stream_elapsed = time.monotonic() - attempt_start
+                gen_window = max(0.1, total_stream_elapsed - first_byte_elapsed)
+                effective_comp_tokens = int((entry or {}).get('completion_tokens') or 0) or max(streamed_delta_chars // 4, sse_delta_chunks)
                 if first_byte_elapsed > _effective_latency_threshold():
                     _mark_degraded(degraded_provider[0])
-                elif status == 200 and degraded_provider[0]:
+                elif entry and entry.get('error') == 'sse_stream_wall_timeout':
+                    # Already demoted at the wall timeout; never pin sticky
+                    # for a stream we had to kill.
+                    pass
+                elif is_sse and total_stream_elapsed > _effective_stream_duration_threshold() \
+                        and (effective_comp_tokens / gen_window) < _effective_min_stream_tps():
+                    _mark_degraded(degraded_provider[0])
+                    try:
+                        self.server.tracer.record_span(
+                            'guard.slow_stream_demotion', kind='GUARDRAIL',
+                            status='ERROR',
+                            attributes={'guardrail.name': 'slow_stream_demotion',
+                                        'guardrail.triggered': True,
+                                        'llm.provider': degraded_provider[0] or '',
+                                        'harness.reason': 'slow_stream_throughput'})
+                    except Exception:
+                        pass
+                elif status == 200 and degraded_provider[0] and not (entry and entry.get('error')):
                     _record_healthy_sticky(degraded_provider[0])
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else b''
@@ -1514,7 +1817,9 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                      max_context_tokens: int | None = None,
                      sml_results_dir: str | Path | None = None,
                      max_steps: int | None = None,
-                     read_only_files: Iterable[str] | None = None):
+                     read_only_files: Iterable[str] | None = None,
+                     observation_archive_dir: str | Path | None = None,
+                     sql_unique_keys: Mapping[str, Collection[str]] | None = None):
     srv = OpenRouterGuardProxy(gate, upstream_url=upstream_url, request_timeout=request_timeout,
                                default_model=default_model, reasoning_max_tokens=reasoning_max_tokens,
                                allowed_files=allowed_files, health_store=health_store, tracer=tracer,
@@ -1526,7 +1831,9 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                                max_context_tokens=max_context_tokens,
                                sml_results_dir=sml_results_dir,
                                max_steps=max_steps,
-                               read_only_files=read_only_files)
+                               read_only_files=read_only_files,
+                               observation_archive_dir=observation_archive_dir,
+                               sql_unique_keys=sql_unique_keys)
     thread = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
     thread.start()
     try:

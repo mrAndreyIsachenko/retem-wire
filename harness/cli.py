@@ -367,7 +367,14 @@ def _run_run(args: argparse.Namespace) -> int:
     if isinstance(result, dict):
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         status = result.get("status")
-        return 0 if status in ("passed", "validated", "configuration_verified_no_model_call") else 1
+        return 0 if status in (
+            "passed",
+            "validated",
+            "succeeded",
+            "validation_passed_review_required",
+            "patch_ready_review_required",
+            "configuration_verified_no_model_call",
+        ) else 1
     return int(result)
 
 
@@ -403,10 +410,18 @@ def _run_plan(args: argparse.Namespace) -> int:
     from harness.proxy import GuardError
     from harness.sandbox import execute_plan, validate_plan
 
+    import inspect
+
     try:
         raw_plan = json.loads(Path(args.plan_manifest).read_text())
         if args.validate_only:
-            plan = validate_plan(raw_plan)
+            try:
+                plan = validate_plan(
+                    raw_plan,
+                    auto_serialize_conflicts=bool(getattr(args, "auto_serialize", False)),
+                )
+            except TypeError:
+                plan = validate_plan(raw_plan)
             print(json.dumps({
                 'plan_id': plan['plan_id'],
                 'status': 'validated',
@@ -414,7 +429,17 @@ def _run_plan(args: argparse.Namespace) -> int:
                 'max_parallel': plan['max_parallel'],
             }, indent=2, sort_keys=True))
             return 0
-        result = execute_plan(raw_plan, state=Path(args.state_dir) if args.state_dir else None)
+        exec_kwargs = {
+            "resume": bool(getattr(args, "resume", False)),
+            "escalate_failed": bool(getattr(args, "escalate_failed", False)),
+            "auto_serialize_conflicts": bool(getattr(args, "auto_serialize", False)),
+        }
+        allowed = set(inspect.signature(execute_plan).parameters)
+        result = execute_plan(
+            raw_plan,
+            state=Path(args.state_dir) if args.state_dir else None,
+            **{k: v for k, v in exec_kwargs.items() if k in allowed},
+        )
         print(json.dumps(result, indent=2, sort_keys=True, default=str))
         return 0 if result.get('status') == 'succeeded' else 1
     except (GuardError, OSError, ValueError) as exc:
@@ -423,6 +448,220 @@ def _run_plan(args: argparse.Namespace) -> int:
             'reason': str(exc) if isinstance(exc, GuardError) else type(exc).__name__,
         }))
         return 1
+
+
+def _run_quick(args: argparse.Namespace) -> int:
+    from harness.sandbox import compile_task_spec, run_task
+
+    state_dir = args.state_dir or os.environ.get("HARNESS_STATE_DIR")
+    prompt = args.prompt
+    if prompt == "-":
+        prompt = sys.stdin.read()
+    if prompt is None and args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    if not prompt:
+        print(json.dumps({"status": "error", "reason": "prompt_required"}))
+        return 2
+    spec = compile_task_spec(
+        directory=args.directory,
+        files=list(args.files),
+        read_only_files=list(args.read_only or []),
+        test_targets=list(args.test or []),
+        prompt=prompt,
+        task_id=args.task_id,
+        model=args.model,
+        worktree=bool(args.worktree),
+        escalate=bool(args.escalate),
+        state=state_dir,
+        persist=True,
+    )
+    task_id = spec.get("task_id") if isinstance(spec, dict) else getattr(spec, "task_id", None)
+    from harness.sandbox import STATE as DEFAULT_SANDBOX_STATE
+    base = Path(state_dir) if state_dir else Path(DEFAULT_SANDBOX_STATE)
+    manifests = base / "manifests"
+    manifests.mkdir(parents=True, exist_ok=True)
+    manifest_path = manifests / ("%s.json" % task_id)
+    payload = spec if isinstance(spec, dict) else getattr(spec, "to_dict", lambda: dict(spec))()
+    manifest_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if args.check:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        return 0
+    result = run_task(manifest_path, state=str(state_dir) if state_dir else None,
+                      upstream_url=getattr(args, "upstream_url", None))
+    if isinstance(result, dict):
+        print(json.dumps(result, indent=2, sort_keys=True, default=str))
+        status = result.get("status")
+        return 0 if status in (
+            "passed",
+            "validated",
+            "succeeded",
+            "validation_passed_review_required",
+            "patch_ready_review_required",
+            "configuration_verified_no_model_call",
+        ) else 1
+    return int(result)
+
+
+def _run_resume(args: argparse.Namespace) -> int:
+    from harness.proxy import GuardError
+    from harness.sandbox import resume_run
+
+    try:
+        res = resume_run(
+            args.target,
+            state=args.state_dir,
+            escalate=bool(args.escalate),
+            model=args.model,
+            mode_from=args.mode_from,
+            extra_steps=args.extra_steps,
+            extra_timeout=args.extra_timeout,
+            prompt_note=args.note,
+            force=bool(args.force),
+            upstream_url=args.upstream_url,
+        )
+    except GuardError as exc:
+        print(json.dumps({"status": "blocked", "reason": str(exc)}))
+        return 1
+    print(json.dumps(res, indent=2, sort_keys=True, default=str))
+    return 0 if res.get("status") in (
+        "validation_passed_review_required",
+        "patch_ready_review_required",
+        "succeeded",
+    ) else 1
+
+
+def _run_revert(args: argparse.Namespace) -> int:
+    from harness.proxy import GuardError
+    from harness.sandbox import revert_run_changes
+
+    try:
+        res = revert_run_changes(args.target, state=args.state_dir, force=bool(args.force))
+    except GuardError as exc:
+        print(json.dumps({"status": "blocked", "reason": str(exc)}))
+        return 1
+    print(json.dumps(res, indent=2, sort_keys=True, default=str))
+    return 0
+
+
+def _run_inspect(args: argparse.Namespace) -> int:
+    from harness.sandbox import resolve_run_target
+
+    run_dir = resolve_run_target(args.state_dir, args.target)
+    run_id = run_dir.name
+    res_path = run_dir / "result.json"
+    result: dict = {}
+    if res_path.is_file():
+        try:
+            result = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = {}
+    test_log = run_dir / "test.log"
+    compact_failure = None
+    if test_log.is_file():
+        try:
+            lines = test_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            err_lines = [ln for ln in lines if ln.lstrip().startswith("E ")]
+            if err_lines:
+                compact_failure = "\n".join(err_lines[-10:])
+        except OSError:
+            compact_failure = None
+    summary = {
+        "run_id": run_id,
+        "task_id": result.get("task_id"),
+        "status": result.get("status"),
+        "reason": result.get("reason"),
+        "model": result.get("model"),
+        "steps": result.get("steps"),
+        "duration_seconds": result.get("duration_seconds") or result.get("duration"),
+        "cost": result.get("cost"),
+        "observed_cost": result.get("observed_cost"),
+        "billing": result.get("billing"),
+        "changed_files": result.get("changed_files"),
+        "compact_test_failure": compact_failure,
+        "next_command": "harness resume %s --escalate" % run_id
+        if result.get("status") in ("failed", "blocked", "validation_failed")
+        else "harness diff %s --apply" % run_id,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True, default=str))
+    return 0
+
+
+def _run_reconcile(args: argparse.Namespace) -> int:
+    from harness.proxy import GuardError
+    from harness.sandbox import reconcile_run, resolve_run_target, settle_unsettled_run_for_operator
+
+    run_dir = resolve_run_target(args.state_dir, args.target)
+    try:
+        if args.settle_unexposed:
+            res = settle_unsettled_run_for_operator(
+                run_dir,
+                verified_by=args.verified_by,
+                mapping_source=args.reason,
+                state=args.state_dir,
+            )
+        else:
+            if not args.evidence:
+                print(json.dumps({"status": "error", "reason": "evidence_required"}))
+                return 2
+            res = reconcile_run(run_dir, json.loads(args.evidence.read_text()), state=args.state_dir)
+    except (GuardError, OSError, ValueError) as exc:
+        print(json.dumps({"status": "blocked", "reason": str(exc)}))
+        return 1
+    print(json.dumps(res, indent=2, sort_keys=True, default=str))
+    return 0 if res.get("status") != "error" else 1
+
+
+def _run_diff(args: argparse.Namespace) -> int:
+    from harness.proxy import GuardError
+    from harness.sandbox import apply_run_changes, resolve_run_target
+
+    if args.apply:
+        try:
+            res = apply_run_changes(args.target, state=args.state_dir, force=bool(args.force))
+        except GuardError as exc:
+            print(json.dumps({"status": "blocked", "reason": str(exc)}))
+            return 1
+        print(json.dumps(res, indent=2, sort_keys=True, default=str))
+        return 0
+    run_dir = resolve_run_target(args.state_dir, args.target)
+    print((run_dir / "changes.patch").read_text(encoding="utf-8"))
+    return 0
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    from harness.report import format_doctor_markdown, run_doctor
+
+    data = run_doctor(
+        state_dir=args.state_dir,
+        days=args.days,
+        fix_unsettled=bool(args.fix_unsettled),
+        prune_worktrees=bool(args.prune_worktrees),
+    )
+    if args.json:
+        print(json.dumps(data, indent=2, sort_keys=True, default=str))
+    else:
+        from harness.report import format_doctor_markdown
+
+        print(format_doctor_markdown(data))
+    return 0
+
+
+def _run_provenance(args: argparse.Namespace) -> int:
+    from harness.proxy import GuardError
+    from harness.report import format_run_provenance
+
+    try:
+        text = format_run_provenance(
+            args.state_dir,
+            args.target,
+            plan_id=args.plan_id,
+            as_json=args.json,
+        )
+    except GuardError as exc:
+        print(json.dumps({"status": "blocked", "reason": str(exc)}))
+        return 1
+    print(text)
+    return 0
 
 
 def _run_rollout(args: argparse.Namespace) -> int:
@@ -604,7 +843,8 @@ def _run_herdr_action(args: argparse.Namespace) -> int:
     herdr = _herdr_module()
     result = herdr.herdr_run_action(
         args.herdr_action, args.run_id, state_dir=args.state_dir,
-        model=getattr(args, 'model', None))
+        model=getattr(args, 'model', None),
+        **({'force': True} if getattr(args, 'force', False) else {}))
     print(json.dumps(result, sort_keys=True, default=str))
     return 0 if result.get('status') == 'ok' else 1
 
@@ -852,6 +1092,9 @@ def _build_parser() -> argparse.ArgumentParser:
     plan_cmd.add_argument('plan_manifest', help='path to JSON plan manifest')
     plan_cmd.add_argument('--validate-only', action='store_true', help='validate plan DAG without executing')
     plan_cmd.add_argument('--state-dir', default=None, help='optional state directory override')
+    plan_cmd.add_argument('--resume', action='store_true', help='resume already-started plan tasks instead of failing')
+    plan_cmd.add_argument('--escalate-failed', action='store_true', help='escalate failed plan tasks with a stronger model')
+    plan_cmd.add_argument('--auto-serialize', action='store_true', help='auto-serialize conflicting waves instead of rejecting')
     plan_cmd.set_defaults(handler=_run_plan)
 
     replay = subparsers.add_parser(
@@ -1144,6 +1387,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="state directory containing runs/ (default: %(default)s)")
     herdr_action_abort.set_defaults(handler=_run_herdr_action)
 
+    herdr_action_revert = herdr_action_sub.add_parser(
+        "revert", help="revert a run's file changes")
+    herdr_action_revert.add_argument("--run-id", required=True, help="run id")
+    herdr_action_revert.add_argument(
+        "--state-dir",
+        default=default_state_dir,
+        help="state directory containing runs/ (default: %(default)s)")
+    herdr_action_revert.add_argument("--force", action="store_true")
+    herdr_action_revert.set_defaults(handler=_run_herdr_action)
+
+    herdr_action_apply = herdr_action_sub.add_parser(
+        "apply-patch", help="apply a run's changes.patch")
+    herdr_action_apply.add_argument("--run-id", required=True, help="run id")
+    herdr_action_apply.add_argument(
+        "--state-dir",
+        default=default_state_dir,
+        help="state directory containing runs/ (default: %(default)s)")
+    herdr_action_apply.add_argument("--force", action="store_true")
+    herdr_action_apply.set_defaults(handler=_run_herdr_action)
+
     herdr_ui = herdr_sub.add_parser("ui", help="open the dashboard pane via herdr-app")
     herdr_ui.add_argument(
         "--direction", choices=("right", "down"), default="right",
@@ -1157,6 +1420,79 @@ def _build_parser() -> argparse.ArgumentParser:
         help="state directory for the canary stamp cache (default: %(default)s)")
     canary.add_argument("--json", action="store_true", help="print raw JSON stamp")
     canary.set_defaults(handler=_run_canary)
+
+    quick_cmd = subparsers.add_parser(
+        'quick',
+        help='Compile a task spec from flags and run it immediately.',
+    )
+    quick_cmd.add_argument('-d', '--directory', default=None, help='working directory for the task')
+    quick_cmd.add_argument('-f', '--files', nargs='+', required=True, help='files the task may edit')
+    quick_cmd.add_argument('-r', '--read-only', nargs='*', default=[], help='read-only context files')
+    quick_cmd.add_argument('-t', '--test', nargs='*', default=[], help='test command arguments')
+    quick_cmd.add_argument('-p', '--prompt', default=None, help="task prompt ('-' reads stdin)")
+    quick_cmd.add_argument('--prompt-file', default=None, help='read the task prompt from a file')
+    quick_cmd.add_argument('--id', dest='task_id', default=None, help='explicit task id')
+    quick_cmd.add_argument('--model', default=None, help='model override')
+    quick_cmd.add_argument('--worktree', action='store_true', help='run in an isolated git worktree')
+    quick_cmd.add_argument('--escalate', action='store_true', help='use the escalated teacher model')
+    quick_cmd.add_argument('--check', '--dry-run', dest='check', action='store_true', help='print the compiled manifest without running')
+    quick_cmd.add_argument('--state-dir', default=None, help='state directory override')
+    quick_cmd.set_defaults(handler=_run_quick)
+
+    resume_cmd = subparsers.add_parser('resume', help='Resume a failed or blocked run.')
+    resume_cmd.add_argument('target', nargs='?', default='@last-failed', help='run id or @last-failed/@latest')
+    resume_cmd.add_argument('--state-dir', default=None, help='state directory override')
+    resume_cmd.add_argument('--escalate', action='store_true', help='resume with the escalated model')
+    resume_cmd.add_argument('--model', default=None, help='model override')
+    resume_cmd.add_argument('--from', dest='mode_from', choices=('auto', 'checkpoint', 'clean'), default='auto')
+    resume_cmd.add_argument('--extra-steps', type=int, default=0)
+    resume_cmd.add_argument('--extra-timeout', type=int, default=0)
+    resume_cmd.add_argument('--note', default='')
+    resume_cmd.add_argument('--force', action='store_true')
+    resume_cmd.add_argument('--upstream-url', default=None)
+    resume_cmd.set_defaults(handler=_run_resume)
+
+    revert_cmd = subparsers.add_parser('revert', help='Revert the file changes a run made.')
+    revert_cmd.add_argument('target', nargs='?', default='@latest')
+    revert_cmd.add_argument('--state-dir', default=None)
+    revert_cmd.add_argument('--force', action='store_true')
+    revert_cmd.set_defaults(handler=_run_revert)
+
+    inspect_cmd = subparsers.add_parser('inspect', help='Print a JSON summary of a run.')
+    inspect_cmd.add_argument('target', nargs='?', default='@latest')
+    inspect_cmd.add_argument('--state-dir', default=None)
+    inspect_cmd.set_defaults(handler=_run_inspect)
+
+    reconcile_cmd = subparsers.add_parser('reconcile', help='Reconcile a run from recorded evidence.')
+    reconcile_cmd.add_argument('target')
+    reconcile_cmd.add_argument('--state-dir', default=None)
+    reconcile_cmd.add_argument('--evidence', type=Path, default=None, help='path to a JSON evidence file')
+    reconcile_cmd.add_argument('--settle-unexposed', action='store_true')
+    reconcile_cmd.add_argument('--verified-by', default=None)
+    reconcile_cmd.add_argument('--reason', default=None)
+    reconcile_cmd.set_defaults(handler=_run_reconcile)
+
+    diff_cmd = subparsers.add_parser('diff', help='Print (or apply) the changes.patch of a run.')
+    diff_cmd.add_argument('target', nargs='?', default='@latest')
+    diff_cmd.add_argument('--state-dir', default=None)
+    diff_cmd.add_argument('--apply', action='store_true')
+    diff_cmd.add_argument('--force', action='store_true')
+    diff_cmd.set_defaults(handler=_run_diff)
+
+    doctor_cmd = subparsers.add_parser('doctor', help='Health-check the state directory.')
+    doctor_cmd.add_argument('--state-dir', default=default_state_dir)
+    doctor_cmd.add_argument('--days', type=int, default=3)
+    doctor_cmd.add_argument('--fix-unsettled', action='store_true')
+    doctor_cmd.add_argument('--prune-worktrees', action='store_true')
+    doctor_cmd.add_argument('--json', action='store_true')
+    doctor_cmd.set_defaults(handler=_run_doctor)
+
+    provenance_cmd = subparsers.add_parser('provenance', help='Show provenance for a run or plan.')
+    provenance_cmd.add_argument('target', nargs='?', default='@latest')
+    provenance_cmd.add_argument('--plan', dest='plan_id', default=None)
+    provenance_cmd.add_argument('--state-dir', default=default_state_dir)
+    provenance_cmd.add_argument('--json', action='store_true')
+    provenance_cmd.set_defaults(handler=_run_provenance)
 
     return parser
 

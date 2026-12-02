@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -1014,6 +1015,382 @@ class SearchRunTranscriptTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["turn_index"], 7)
         self.assertTrue(results[0]["is_direct_hit"])
+
+
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+from harness import finops
+from harness.proxy import GuardError
+
+
+class TestH100StateRunIndexAndTargetResolver(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.state = self.base / "state"
+        self.addCleanup(self._tmp.cleanup)
+
+    def _write_run(self, name, result, *, reconciliation=None, task=None) -> Path:
+        run_dir = self.state / "runs" / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        if reconciliation is not None:
+            (run_dir / "billing-reconciliation.json").write_text(
+                json.dumps(reconciliation), encoding="utf-8")
+        if task is not None:
+            (run_dir / "task.json").write_text(json.dumps(task), encoding="utf-8")
+        return run_dir
+
+    def test_warm_sync_parses_nothing(self) -> None:
+        self._write_run("run1", {"task_id": "t1", "status": "blocked"})
+        index = report.StateRunIndex(self.state)
+        with index:
+            index.sync()
+            self.assertGreaterEqual(index.last_parsed, 1)
+        with report.StateRunIndex(self.state) as warm:
+            time.sleep(2.1)  # skip the 2s "recently touched" re-parse window
+            warm.sync()
+            self.assertEqual(warm.last_parsed, 0)
+
+    def test_prior_cost_corrupt_journal_errors(self) -> None:
+        (self.state / "runs" / "bad").mkdir(parents=True)
+        (self.state / "runs" / "bad" / "result.json").write_text(
+            "not json at all", encoding="utf-8")
+        with self.assertRaises(GuardError) as ctx:
+            finops.prior_cost(self.state, "t1")
+        self.assertEqual(str(ctx.exception), "unreadable_cost_journal")
+
+        shutil.rmtree(self.state / "runs" / "bad")
+        self._write_run("nondict", [1, 2, 3])
+        with self.assertRaises(GuardError) as ctx:
+            finops.prior_cost(self.state, "t1")
+        self.assertEqual(str(ctx.exception), "invalid_cost_journal")
+
+    def test_prior_cost_tampered_reconciliation(self) -> None:
+        result = {"task_id": "t1", "status": "blocked", "session_id": "s1",
+                  "observed_cost": 0.01}
+        run_dir = self._write_run("run1", result)
+        rec_path = run_dir / "billing-reconciliation.json"
+        rec_path.write_text(json.dumps({
+            "schema": "verified_billing.v1", "session_id": "s1",
+            "task_id": "t1", "cost": 0.01, "result_sha256": "0" * 64,
+        }), encoding="utf-8")
+        with self.assertRaises(GuardError) as ctx:
+            finops.prior_cost(self.state, "t1")
+        self.assertEqual(str(ctx.exception), "reconciliation_source_changed")
+
+        rec_path.write_text(json.dumps({
+            "schema": "verified_billing.v1", "session_id": "s2",
+            "task_id": "t1", "cost": 0.01,
+            "result_sha256": hashlib.sha256(
+                (run_dir / "result.json").read_bytes()).hexdigest(),
+        }), encoding="utf-8")
+        with self.assertRaises(GuardError) as ctx:
+            finops.prior_cost(self.state, "t1")
+        self.assertEqual(str(ctx.exception), "invalid_billing_reconciliation")
+
+    def test_concurrent_sync_under_wal(self) -> None:
+        for i in range(4):
+            self._write_run(f"run{i}", {"task_id": f"t{i}", "status": "blocked"})
+        errors = []
+
+        def worker():
+            try:
+                with report.StateRunIndex(self.state) as index:
+                    index.sync()
+                    index.rows()
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+
+    def test_resolve_run_target_selectors_and_collisions(self) -> None:
+        state = self.state
+        old_dir = self._write_run("20260101-old", {
+            "task_id": "t-old", "status": "blocked", "started_at": 1000.0})
+        failed_dir = self._write_run("20260102-failed", {
+            "task_id": "t-failed", "status": "blocked", "started_at": 2000.0})
+        passed_dir = self._write_run("20260103-passed", {
+            "task_id": "t-passed",
+            "status": "validation_passed_review_required", "started_at": 3000.0})
+        self._write_run("20260104-ephemeral", {
+            "task_id": "h42-test", "status": "blocked", "started_at": 4000.0,
+            "files": ["/var/folders/xx/tmp/probe.py"]})
+        self._write_run("20260105-check", {
+            "task_id": "t-check",
+            "status": "configuration_verified_no_model_call", "started_at": 5000.0})
+
+        self.assertEqual(report.resolve_run_target(state, "@latest"), passed_dir.resolve())
+        self.assertEqual(
+            report.resolve_run_target(state, "@last-failed"), failed_dir.resolve())
+        self.assertEqual(
+            report.resolve_run_target(state, "@last-passed"), passed_dir.resolve())
+        self.assertEqual(report.resolve_run_target(state, "20260101-old"), old_dir.resolve())
+
+        # CWD folder collision: a "tests" directory without result.json must
+        # not short-circuit task-id resolution.
+        cwd_dir = self.base / "cwd"
+        cwd_dir.mkdir()
+        (cwd_dir / "tests").mkdir()
+        task_dir = self._write_run("20260106-task", {
+            "task_id": "tests", "status": "blocked", "started_at": 6000.0})
+        prev_cwd = os.getcwd()
+        os.chdir(cwd_dir)
+        try:
+            self.assertEqual(
+                report.resolve_run_target(state, "tests"), task_dir.resolve())
+        finally:
+            os.chdir(prev_cwd)
+
+        # 8-hex prefix of a 32-hex run id.
+        full_id = "deadbeef" + "0" * 24
+        prefix_dir = self._write_run(full_id, {
+            "task_id": "t-prefix", "status": "blocked", "started_at": 7000.0})
+        self.assertEqual(
+            report.resolve_run_target(state, "deadbeef"), prefix_dir.resolve())
+
+        # --check-only task is not resolvable by task id alone.
+        with self.assertRaises(GuardError) as ctx:
+            report.resolve_run_target(state, "t-check")
+        self.assertEqual(str(ctx.exception), "run_target_not_found")
+
+        # Exact run-id whose task_id differs from a task-id match -> ambiguous.
+        self._write_run("clash", {
+            "task_id": "other-task", "status": "blocked", "started_at": 8000.0})
+        self._write_run("20260108-clash-task", {
+            "task_id": "clash", "status": "blocked", "started_at": 8500.0})
+        with self.assertRaises(GuardError) as ctx:
+            report.resolve_run_target(state, "clash")
+        self.assertEqual(str(ctx.exception), "ambiguous_run_target")
+
+        with self.assertRaises(GuardError):
+            report.resolve_run_target(state, "@nonexistent")
+        with self.assertRaises(GuardError):
+            report.resolve_run_target(state, "")
+
+
+from unittest import mock
+
+
+class TestH100DoctorAndProvenance(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.state = self.base / "state"
+        (self.state / "runs").mkdir(parents=True)
+        (self.state / "plans").mkdir()
+        (self.state / "worktrees").mkdir()
+        self.now = time.time()
+        self.addCleanup(self._tmp.cleanup)
+
+    def _run(self, name, result, *, requests=None) -> Path:
+        run_dir = self.state / "runs" / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        if requests is not None:
+            (run_dir / "requests.json").write_text(
+                json.dumps(requests), encoding="utf-8")
+        os.utime(run_dir, (self.now, self.now))
+        return run_dir
+
+    def _llm_span(self, model, provider, duration_ms) -> dict:
+        return {
+            "attributes": {
+                "openinference.span.kind": "LLM",
+                "llm.model_name": model,
+                "llm.provider": provider,
+                "duration_ms": duration_ms,
+            }
+        }
+
+    def test_doctor_reports_health_fixes_and_prunes(self) -> None:
+        (self.state / "opencode_canary.json").write_text(json.dumps({
+            "ok": True,
+            "cli_version": "1.2.3",
+            "plugin_hash": "abc123",
+            "syntax_hook_verified": True,
+            "reason": "",
+        }), encoding="utf-8")
+        (self.state / "provider_health.json").write_text(json.dumps({
+            "sticky": {"openrouter/sticky": {"expiry": self.now + 120.0}},
+            "degraded": {"openrouter/degraded": {"expiry": self.now + 60.0}},
+        }), encoding="utf-8")
+
+        self._run("20260101-pass", {
+            "task_id": "pass", "status": "succeeded", "model": "m", "cost": 0.5})
+        spans = [self._llm_span("m", "openrouter", float(i) * 1000.0) for i in range(1, 11)]
+        spans.append(self._llm_span("m", "openrouter", 70_000.0))
+        self._run("20260102-latency", {
+            "task_id": "latency", "status": "succeeded", "model": "m", "cost": 0.0},
+            requests={"proxy": {"spans": spans}})
+        self._run("20260103-unsettled", {"task_id": "unsettled", "status": "blocked"})
+
+        dead_dir = self.state / "worktrees" / "dead-wt"
+        dead_dir.mkdir()
+        self._run("dead-wt", {"task_id": "dead-wt", "status": "blocked"})
+        live_dir = self.state / "worktrees" / "live-wt"
+        live_dir.mkdir()
+        self._run("live-wt", {
+            "task_id": "live-wt", "status": "pending",
+            "supervisor_pid": os.getpid()})
+
+        settled_calls = []
+
+        def fake_settle(run_dir, **kwargs):
+            settled_calls.append((Path(run_dir), kwargs))
+            return {"already_reconciled": False}
+
+        with mock.patch(
+            "harness.finops.settle_unsettled_run_for_operator", side_effect=fake_settle
+        ):
+            data = report.run_doctor(
+                self.state, days=3, fix_unsettled=True,
+                prune_worktrees=True, now=self.now)
+
+        self.assertTrue(data["canary"]["present"])
+        self.assertTrue(data["canary"]["ok"])
+        self.assertEqual(data["canary"]["cli_version"], "1.2.3")
+        self.assertEqual(data["canary"]["plugin_hash"], "abc123")
+        self.assertTrue(data["canary"]["syntax_hook_verified"])
+
+        self.assertIsInstance(data["rolling_slo"], dict)
+        self.assertTrue(data["rolling_slo"])
+
+        trend = data["daily_trend"]
+        self.assertEqual(sum(row["runs"] for row in trend), 5)
+        self.assertTrue(all(row["date"] == time.strftime(
+            "%Y-%m-%d", time.gmtime(self.now)) for row in trend))
+        self.assertEqual(sum(row["passed"] for row in trend), 2)
+
+        self.assertEqual(len(data["provider_health"]["sticky"]), 1)
+        self.assertAlmostEqual(
+            data["provider_health"]["sticky"][0]["ttl_remaining_s"], 120.0, places=1)
+        self.assertEqual(len(data["provider_health"]["degraded"]), 1)
+        self.assertAlmostEqual(
+            data["provider_health"]["degraded"][0]["ttl_remaining_s"], 60.0, places=1)
+
+        latency = data["provider_latency"]
+        self.assertEqual(len(latency), 1)
+        row = latency[0]
+        self.assertEqual(row["model"], "m")
+        self.assertEqual(row["provider"], "openrouter")
+        self.assertEqual(row["calls"], 11)
+        self.assertEqual(row["slow_60s_calls"], 1)
+        self.assertLessEqual(row["p50_s"], row["p90_s"])
+        self.assertLessEqual(row["p90_s"], row["p99_s"])
+
+        self.assertEqual(data["unsettled_runs"], ["20260103-unsettled"])
+        self.assertEqual(data["settled_runs"], ["20260103-unsettled"])
+        self.assertEqual(len(settled_calls), 1)
+        self.assertEqual(settled_calls[0][1]["verified_by"], "harness_doctor")
+        self.assertEqual(settled_calls[0][1]["mapping_source"], "doctor_fix_unsettled")
+        self.assertEqual(Path(settled_calls[0][1]["state"]).resolve(), self.state.resolve())
+
+        self.assertIn(str(dead_dir), data["orphaned_worktrees"])
+        self.assertNotIn(str(live_dir), data["orphaned_worktrees"])
+        self.assertIn(str(dead_dir), data["pruned_worktrees"])
+        self.assertNotIn(str(live_dir), data["pruned_worktrees"])
+        self.assertFalse(dead_dir.exists())
+        self.assertTrue(live_dir.exists())
+
+        resumable_ids = {item["task_id"] for item in data["resumable_tasks"]}
+        self.assertIn("unsettled", resumable_ids)
+        for item in data["resumable_tasks"]:
+            self.assertEqual(
+                item["suggested_command"],
+                f"harness resume {item['task_id']} --escalate")
+
+        markdown = report.format_doctor_markdown(data)
+        self.assertIn("# Harness Health Doctor", markdown)
+        self.assertIn("## Canary", markdown)
+        self.assertIn("1.2.3", markdown)
+        self.assertIn("## Rolling SLO", markdown)
+        self.assertIn("## Daily Trend", markdown)
+        self.assertIn("## Provider Health & Latency", markdown)
+        self.assertIn("Slow >=60s", markdown)
+        self.assertIn("## Hygiene & Next Actions", markdown)
+        self.assertIn("20260103-unsettled", markdown)
+        self.assertIn("harness resume unsettled --escalate", markdown)
+
+    def test_provenance_verified_run_and_plan(self) -> None:
+        self._run("20260110-pass", {
+            "task_id": "ship",
+            "status": "succeeded",
+            "model": "m",
+            "steps": 3,
+            "cost": 0.123456,
+            "hashes_before": {"a.py": "1", "b.py": "2"},
+            "hashes_after": {"a.py": "9", "b.py": "2"},
+        })
+        payload = report.format_run_provenance(
+            self.state, "20260110-pass", as_json=True)
+        self.assertEqual(payload["run_id"], "20260110-pass")
+        self.assertEqual(payload["task_id"], "ship")
+        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual(payload["models"], ["m"])
+        self.assertEqual(payload["steps"], 3)
+        self.assertAlmostEqual(payload["cost_usd"], 0.123456)
+        self.assertEqual(payload["changed_files"], ["a.py"])
+        self.assertEqual(payload["trailers"]["Harness-Run"], "20260110-pass (ship)")
+        self.assertEqual(payload["trailers"]["Harness-Model"], "m")
+        self.assertEqual(payload["trailers"]["Harness-Steps"], "3")
+        self.assertEqual(payload["trailers"]["Harness-Cost-USD"], "0.1235")
+        self.assertEqual(payload["trailers"]["Harness-Validation"], "exit 0")
+
+        markdown = report.format_run_provenance(self.state, "20260110-pass")
+        self.assertIn("# Run Provenance", markdown)
+        self.assertIn("Harness-Run: 20260110-pass (ship)", markdown)
+        self.assertIn("Harness-Validation: exit 0", markdown)
+        self.assertIn("- a.py", markdown)
+
+        plan_path = self.state / "plans" / "plan1.json"
+        plan_path.write_text(json.dumps({
+            "status": "succeeded",
+            "task_id": "t-plan",
+            "nodes": [
+                {"model": "m1", "steps": 2, "cost": 0.1,
+                 "changed_files": ["a.py"]},
+                {"model": "m2", "steps": 1, "cost": 0.2,
+                 "changed_files": ["c.py"]},
+            ],
+        }), encoding="utf-8")
+        plan_payload = report.format_run_provenance(
+            self.state, plan_id="plan1", as_json=True)
+        self.assertEqual(plan_payload["run_id"], "plan1")
+        self.assertEqual(plan_payload["task_id"], "t-plan")
+        self.assertEqual(plan_payload["models"], ["m1", "m2"])
+        self.assertEqual(plan_payload["steps"], 3)
+        self.assertAlmostEqual(plan_payload["cost_usd"], 0.3)
+        self.assertEqual(plan_payload["changed_files"], ["a.py", "c.py"])
+
+        self._run("20260111-blocked", {"task_id": "blocked", "status": "blocked"})
+        with self.assertRaises(GuardError) as ctx:
+            report.format_run_provenance(self.state, "20260111-blocked")
+        self.assertEqual(str(ctx.exception), "unverified_run_cannot_ship")
+
+        with self.assertRaises(GuardError) as ctx:
+            report.format_run_provenance(self.state, plan_id="missing-plan")
+        self.assertEqual(str(ctx.exception), "plan_not_found")
+
+        (self.state / "plans" / "plan2.json").write_text(json.dumps({
+            "status": "blocked", "task_id": "t-plan2", "nodes": [],
+        }), encoding="utf-8")
+        with self.assertRaises(GuardError) as ctx:
+            report.format_run_provenance(self.state, plan_id="plan2")
+        self.assertEqual(str(ctx.exception), "unverified_run_cannot_ship")
 
 
 if __name__ == "__main__":

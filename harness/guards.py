@@ -26,8 +26,11 @@ import builtins
 import difflib
 import json
 import keyword
+import math
 import os
 import re
+import stat
+import uuid
 from bisect import bisect_right
 from collections.abc import Collection, Iterable, Mapping, Sequence
 import hashlib
@@ -1017,6 +1020,8 @@ def apply_transactional_multiedit(
             hint = f" (near-matching lines: {', '.join(near)})" if near else ""
             return False, content, f"Edit #{idx + 1} had 0 matches{hint}"
 
+    if buf == content:
+        return False, content, "No changes to apply: content unchanged"
     return True, buf, f"Applied {len(edits)} edit(s) successfully."
 
 
@@ -1154,7 +1159,10 @@ def apply_context_patch(content: str, patch_text: str) -> tuple[bool, str, str]:
             ctx = f" below anchor {anchor!r}" if anchor else ""
             return False, content, f"Hunk #{h_idx + 1} had 0 matches{ctx}"
 
-    return True, "\n".join(buf_lines), f"Applied {len(hunks)} hunk(s) successfully."
+    updated = "\n".join(buf_lines)
+    if updated == content:
+        return False, content, "No changes to apply: content unchanged"
+    return True, updated, f"Applied {len(hunks)} hunk(s) successfully."
 
 
 def _collect_local_bound_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
@@ -1684,6 +1692,12 @@ _WRITE_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+#: Observation-archive files written by :func:`archive_tool_observation`.
+#: Reads of these archived paths never count toward read-stall detection.
+_OBS_ARCHIVE_PATH_RE = re.compile(
+    r"^/(?:private/)?tmp/hb-[0-9a-f]{12}/observations/obs_[0-9a-f]{16}\.txt$"
+)
+
 
 def detect_zero_edit_read_stall(
     messages: list[dict[str, Any]], *, min_read_turns: int = 3
@@ -1700,7 +1714,7 @@ def detect_zero_edit_read_stall(
     for message in messages:
         if not isinstance(message, dict):
             continue
-        names: list[Any] = []
+        names: list[tuple[Any, str]] = []
         message_has_read = False
         tool_calls = message.get("tool_calls")
         if isinstance(tool_calls, list):
@@ -1708,19 +1722,24 @@ def detect_zero_edit_read_stall(
                 if isinstance(call, dict):
                     fn = call.get("function")
                     raw_name = fn.get("name") if isinstance(fn, dict) and fn.get("name") else call.get("name")
-                    names.append(raw_name)
+                    raw_path = _stale_tool_file_path(
+                        fn.get("arguments") if isinstance(fn, dict) else None
+                    )
+                    names.append((raw_name, raw_path))
         content = message.get("content")
         if isinstance(content, list):
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
-                    names.append(block.get("name"))
-        for name in names:
+                    names.append((block.get("name"), _stale_tool_file_path(block.get("input"))))
+        for name, raw_path in names:
             if not isinstance(name, str):
                 continue
             normalized = name.strip().lower()
             if normalized in _WRITE_EDIT_TOOL_NAMES:
                 write_edit_calls += 1
             elif normalized in _READ_TOOL_NAMES:
+                if _OBS_ARCHIVE_PATH_RE.match(raw_path or ""):
+                    continue
                 read_calls += 1
                 message_has_read = True
         if message_has_read:
@@ -2004,7 +2023,7 @@ def check_egress_payload(
     payload: Mapping[str, Any],
     *,
     allowed_models: Iterable[str] | None = None,
-    max_payload_bytes: int = MAX_EGRESS_PAYLOAD_BYTES,
+    max_payload_bytes: int | None = MAX_EGRESS_PAYLOAD_BYTES,
     allowed_phi_tokens: Collection[str] | None = None,
     enforce_phi_canaries: bool = True,
 ) -> list[str]:
@@ -2081,6 +2100,42 @@ def check_egress_payload(
                             f"leaked PHI canary (SSN) in messages[{idx}]"
                         )
 
+    # /responses envelope: scan `instructions` and `input` with the same
+    # credential / PHI-canary logic used for `messages`.
+    for field in ("instructions", "input"):
+        field_value = payload.get(field)
+        field_texts: list[tuple[str, bool]] = []
+        if isinstance(field_value, str):
+            field_texts.append((field_value, False))
+        elif isinstance(field_value, list):
+            for text, phi_key in _iter_scannable_texts(field_value):
+                field_texts.append((text, phi_key))
+        for text, phi_key in field_texts:
+            if not text:
+                continue
+            for label, pattern in _CREDENTIAL_PATTERNS:
+                if label not in _SECRET_ONLY_LABELS and not enforce_phi_canaries:
+                    continue
+                if label in _SECRET_ONLY_LABELS:
+                    triggered = pattern.search(text) is not None
+                else:
+                    triggered = any(
+                        m.group(0) not in allowed_phi_set
+                        for m in pattern.finditer(text)
+                    )
+                if triggered:
+                    violations.append(
+                        f"leaked credential pattern ({label}) in {field}"
+                    )
+            if enforce_phi_canaries:
+                ssn_matches = [m.group(0) for m in _SSN_PATTERN.finditer(text)]
+                if any(tok not in allowed_phi_set for tok in ssn_matches) and (
+                    phi_key or _PHI_CONTEXT_RE.search(text)
+                ):
+                    violations.append(
+                        f"leaked PHI canary (SSN) in {field}"
+                    )
+
     if allowed_models is not None:
         allowed_set = set(allowed_models)
         if allowed_set:
@@ -2090,14 +2145,15 @@ def check_egress_payload(
                     f"disallowed model {model!r}; allowed: {sorted(allowed_set)}"
                 )
 
-    try:
-        serialized_size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
-    except (TypeError, ValueError):
-        serialized_size = len(repr(payload).encode("utf-8"))
-    if serialized_size > max_payload_bytes:
-        violations.append(
-            f"payload size {serialized_size} bytes exceeds max_payload_bytes {max_payload_bytes}"
-        )
+    if max_payload_bytes is not None:
+        try:
+            serialized_size = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+        except (TypeError, ValueError):
+            serialized_size = len(repr(payload).encode("utf-8"))
+        if serialized_size > max_payload_bytes:
+            violations.append(
+                f"payload size {serialized_size} bytes exceeds max_payload_bytes {max_payload_bytes}"
+            )
     return violations
 
 
@@ -3384,9 +3440,31 @@ def inject_read_guard_hints(
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "tool_use":
                     names.append(str(block.get("name") or ""))
+        pairs: list[tuple[str, str]] = []
+        if isinstance(tool_calls, list):
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, dict):
+                    continue
+                function = tool_call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                pairs.append((
+                    str(function.get("name") or tool_call.get("name") or ""),
+                    _stale_tool_file_path(function.get("arguments")),
+                ))
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    pairs.append((
+                        str(block.get("name") or ""),
+                        _stale_tool_file_path(block.get("input")),
+                    ))
         if any(name in _READ_RESET_TOOLS for name in names):
             consecutive_read_turns = 0
-        elif any(name in _READ_TOOLS for name in names):
+        elif any(
+            name in _READ_TOOLS and not _OBS_ARCHIVE_PATH_RE.match(p or "")
+            for name, p in pairs
+        ):
             consecutive_read_turns += 1
 
     if consecutive_read_turns >= 3:
@@ -4874,40 +4952,196 @@ _NOISY_TEST_MARKERS = (
     'short test summary info',
 )
 
+_SAVED_TO_RE = re.compile(r'saved_to=([^\s\)\]]+)')
 
-def prune_noisy_tool_outputs(messages: list[dict], max_tool_chars: int = 4000) -> tuple[list[dict], int]:
+
+def archive_tool_observation(text: str, archive_dir: str | Path | None) -> str | None:
+    """Write ``text`` to ``archive_dir`` and return its path, or ``None``."""
+    if not archive_dir or not isinstance(text, str) or not text:
+        return None
+    if os.path.islink(str(archive_dir)):
+        return None
+    try:
+        Path(archive_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
+        dir_fd = os.open(
+            str(archive_dir),
+            os.O_RDONLY
+            | getattr(os, 'O_DIRECTORY', 0)
+            | getattr(os, 'O_NOFOLLOW', 0),
+        )
+    except OSError:
+        return None
+    dst_name = ''
+    tmp_name = ''
+    try:
+        dst_name = (
+            f"obs_{hashlib.sha256(text.encode('utf-8', errors='replace')).hexdigest()[:16]}.txt"
+        )
+        dst_path = str(Path(archive_dir) / dst_name)
+        try:
+            st = os.lstat(dst_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            return None if stat.S_ISLNK(st.st_mode) else dst_path
+        tmp_name = f'.{dst_name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp'
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, text.encode('utf-8', errors='replace'))
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, dst_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = ''
+        return dst_path
+    except OSError:
+        return None
+    finally:
+        if tmp_name:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+
+
+def _already_compacted_or_archived(text: str) -> bool:
+    return (
+        _SWE_PRUNER_MARKER in text
+        or '[HARNESS CONTEXT BUDGET:' in text
+        or '[STALE READ COMPACTED:' in text
+        or _SAVED_TO_RE.search(text) is not None
+    )
+
+
+def _prune_noisy_text(
+    text: str, max_tool_chars: int, archive_dir: str | Path | None
+) -> str | None:
+    """Return the compacted digest for one tool-output slot, or ``None``."""
+    if not isinstance(text, str) or len(text) <= max_tool_chars:
+        return None
+    if _SWE_PRUNER_MARKER in text:
+        return None
+    if not any(marker in text for marker in _NOISY_TEST_MARKERS):
+        return None
+    base_trailer = _SWE_PRUNER_MARKER + ' noisy test output compacted]'
+    saved_path: str | None = None
+    existing = _SAVED_TO_RE.search(text)
+    if existing is not None:
+        saved_path = existing.group(1)
+    elif _already_compacted_or_archived(text):
+        return None
+    else:
+        saved_path = archive_tool_observation(text, archive_dir)
+    trailer = base_trailer
+    if saved_path:
+        candidate = f'{base_trailer} (saved_to={saved_path})'
+        if len(candidate) + 20 <= max_tool_chars:
+            trailer = candidate
+    digest = extract_compact_test_failure(
+        text, max_lines=45, max_chars=max(1, max_tool_chars - len(trailer))
+    )
+    return (digest + '\n' + trailer)[:max_tool_chars]
+
+
+def prune_noisy_tool_outputs(
+    messages: list[dict],
+    max_tool_chars: int = 4000,
+    *,
+    archive_dir: str | Path | None = None,
+) -> tuple[list[dict], int]:
     """H-31 SWE-Pruner Lite: compact bloated test/traceback tool outputs.
 
-    Scans ``messages`` for ``role == 'tool'`` messages whose string content
-    exceeds ``max_tool_chars`` and has not already been pruned. Content that
-    looks like pytest/unittest output (failures header, errors header,
-    traceback, or short summary) is replaced by a compact digest from
-    :func:`extract_compact_test_failure` plus a pruner marker line. Non-test
-    outputs (e.g. large file dumps) are left intact.
+    Handles OpenAI ``role == 'tool'`` string and list content and Anthropic
+    ``tool_result`` blocks with string or inner ``text`` block content.
+    Recognised pytest/unittest output above ``max_tool_chars`` is replaced by a
+    compact digest plus the pruner marker; the full slot is archived first when
+    ``archive_dir`` is provided (unless already compacted or archived).
 
-    Returns ``(new_messages, pruned_count)``. The input list is never mutated;
-    when ``pruned_count == 0`` the original message dicts are reused as-is.
+    Returns ``(new_messages, pruned_count)``. Inputs are never mutated.
     """
     pruned = 0
     new_messages: list[dict] = []
     for message in messages:
-        if (
-            isinstance(message, dict)
-            and message.get('role') == 'tool'
-            and isinstance(message.get('content'), str)
-            and len(message['content']) > max_tool_chars
-            and _SWE_PRUNER_MARKER not in message['content']
-            and any(marker in message['content'] for marker in _NOISY_TEST_MARKERS)
-        ):
-            compacted = extract_compact_test_failure(
-                message['content'], max_lines=45, max_chars=max_tool_chars
-            )
-            new_message = dict(message)
-            new_message['content'] = compacted + '\n' + _SWE_PRUNER_MARKER + ' noisy test output compacted]'
-            new_messages.append(new_message)
-            pruned += 1
-        else:
+        if not isinstance(message, dict):
             new_messages.append(message)
+            continue
+        role = message.get('role')
+        content = message.get('content')
+        if role == 'tool' and isinstance(content, str):
+            replaced = _prune_noisy_text(content, max_tool_chars, archive_dir)
+            if replaced is not None:
+                new_messages.append({**message, 'content': replaced})
+                pruned += 1
+                continue
+        elif role == 'tool' and isinstance(content, list):
+            new_content: list[Any] = []
+            changed = False
+            for item in content:
+                if isinstance(item, str):
+                    replaced = _prune_noisy_text(item, max_tool_chars, archive_dir)
+                    if replaced is not None:
+                        new_content.append(replaced)
+                        changed = True
+                        continue
+                elif isinstance(item, dict) and isinstance(item.get('text'), str):
+                    replaced = _prune_noisy_text(item['text'], max_tool_chars, archive_dir)
+                    if replaced is not None:
+                        new_content.append({**item, 'text': replaced})
+                        changed = True
+                        continue
+                new_content.append(item)
+            if changed:
+                new_messages.append({**message, 'content': new_content})
+                pruned += 1
+                continue
+        elif role in ('user', 'assistant') and isinstance(content, list):
+            new_blocks: list[Any] = []
+            changed = False
+            for block in content:
+                if isinstance(block, dict) and block.get('type') == 'tool_result':
+                    block_content = block.get('content')
+                    if isinstance(block_content, str):
+                        replaced = _prune_noisy_text(block_content, max_tool_chars, archive_dir)
+                        if replaced is not None:
+                            new_blocks.append({**block, 'content': replaced})
+                            changed = True
+                            continue
+                    elif isinstance(block_content, list):
+                        inner: list[Any] = []
+                        inner_changed = False
+                        for item in block_content:
+                            if isinstance(item, dict) and isinstance(item.get('text'), str):
+                                replaced = _prune_noisy_text(item['text'], max_tool_chars, archive_dir)
+                                if replaced is not None:
+                                    inner.append({**item, 'text': replaced})
+                                    inner_changed = True
+                                    continue
+                            elif isinstance(item, str):
+                                replaced = _prune_noisy_text(item, max_tool_chars, archive_dir)
+                                if replaced is not None:
+                                    inner.append(replaced)
+                                    inner_changed = True
+                                    continue
+                            inner.append(item)
+                        if inner_changed:
+                            new_blocks.append({**block, 'content': inner})
+                            changed = True
+                            continue
+                new_blocks.append(block)
+            if changed:
+                new_messages.append({**message, 'content': new_blocks})
+                pruned += 1
+                continue
+        new_messages.append(message)
     return new_messages, pruned
 
 
@@ -4953,6 +5187,25 @@ def _stale_tool_calls(message: Mapping[str, Any]) -> Iterable[tuple[str, str, st
                 )
 
 
+DEFAULT_KV_CACHE_WRITE_READ_RATIO: float = 4.0
+
+
+def compute_kv_cache_breakeven_turns(
+    before_suffix: Iterable[Mapping[str, Any]] | None,
+    after_suffix: Iterable[Mapping[str, Any]] | None,
+    *,
+    cache_write_read_ratio: float = DEFAULT_KV_CACHE_WRITE_READ_RATIO,
+) -> float:
+    """Turns a compacted suffix must survive to repay its KV-cache rewrite."""
+    if cache_write_read_ratio <= 1.0:
+        return 0.0
+    post_compaction_tokens = estimate_messages_tokens(after_suffix)
+    saved_tokens = estimate_messages_tokens(before_suffix) - post_compaction_tokens
+    if saved_tokens <= 0:
+        return math.inf
+    return ((cache_write_read_ratio - 1.0) * post_compaction_tokens) / saved_tokens
+
+
 def compact_stale_reads(
     messages: list[dict],
     turn_index: int = 0,
@@ -4963,6 +5216,8 @@ def compact_stale_reads(
     min_turn: int = 1,
     char_threshold: int | None = None,
     protected_files: Iterable[str] | None = None,
+    remaining_turns: int | None = None,
+    cache_write_read_ratio: float = DEFAULT_KV_CACHE_WRITE_READ_RATIO,
 ) -> tuple[list[dict], int]:
     """H-8/H-30: drop long read outputs that a later edit made stale.
 
@@ -5074,6 +5329,16 @@ def compact_stale_reads(
             }
             new_messages[index] = {**message, "content": content}
         compacted += 1
+    if remaining_turns is not None:
+        if remaining_turns <= 0:
+            return (messages, 0)
+        first_idx = min(idx for idx, _, _, _ in candidates)
+        if compute_kv_cache_breakeven_turns(
+            messages[first_idx:],
+            new_messages[first_idx:],
+            cache_write_read_ratio=cache_write_read_ratio,
+        ) > remaining_turns:
+            return (messages, 0)
     return (new_messages, compacted)
 
 
@@ -5108,6 +5373,7 @@ def _truncate_tool_text(
     head_lines: int,
     tail_lines: int,
     max_context_tokens: int,
+    archive_dir: str | Path | None = None,
 ) -> tuple[str, bool]:
     """Truncate the middle of a large tool output while keeping head and tail."""
     lines = text.splitlines()
@@ -5125,11 +5391,19 @@ def _truncate_tool_text(
         tail = text[-tail_chars:] if len(text) > head_chars + tail_chars else ""
         omitted_lines = 0
         omitted_chars = max(0, len(text) - len(head) - len(tail))
+    saved_path: str | None = None
+    existing = _SAVED_TO_RE.search(text)
+    if existing is not None:
+        saved_path = existing.group(1)
+    elif archive_dir and not _already_compacted_or_archived(text):
+        saved_path = archive_tool_observation(text, archive_dir)
     marker = _CONTEXT_BUDGET_NOTICE.format(
         omitted_lines=omitted_lines,
         omitted_chars=omitted_chars,
         max_context_tokens=max_context_tokens,
     )
+    if saved_path:
+        marker = marker.replace(']...\n', f' (saved_to={saved_path})]...\n', 1)
     return f"{head}{marker}{tail}", True
 
 
@@ -5141,6 +5415,7 @@ def compact_context_window(
     head_lines: int = 12,
     tail_lines: int = 8,
     protected_files: Iterable[str] | None = None,
+    archive_dir: str | Path | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Compact older tool outputs so estimated tokens fit within ``max_context_tokens``."""
     tokens_before = estimate_messages_tokens(messages)
@@ -5259,6 +5534,7 @@ def compact_context_window(
                         head_lines=head_lines,
                         tail_lines=tail_lines,
                         max_context_tokens=max_context_tokens,
+                        archive_dir=archive_dir,
                     )
                     if changed:
                         working[idx] = {**msg, "content": new_text}
@@ -5272,6 +5548,7 @@ def compact_context_window(
                                 head_lines=head_lines,
                                 tail_lines=tail_lines,
                                 max_context_tokens=max_context_tokens,
+                                archive_dir=archive_dir,
                             )
                             if changed:
                                 new_blocks[b_idx] = new_text
@@ -5282,6 +5559,7 @@ def compact_context_window(
                                 head_lines=head_lines,
                                 tail_lines=tail_lines,
                                 max_context_tokens=max_context_tokens,
+                                archive_dir=archive_dir,
                             )
                             if changed:
                                 new_blocks[b_idx] = {**block, "text": new_text}
@@ -5300,6 +5578,7 @@ def compact_context_window(
                             head_lines=head_lines,
                             tail_lines=tail_lines,
                             max_context_tokens=max_context_tokens,
+                            archive_dir=archive_dir,
                         )
                         if changed:
                             new_blocks[b_idx] = {**block, "content": new_text}
@@ -5314,6 +5593,7 @@ def compact_context_window(
                                     head_lines=head_lines,
                                     tail_lines=tail_lines,
                                     max_context_tokens=max_context_tokens,
+                                    archive_dir=archive_dir,
                                 )
                                 if changed:
                                     inner_blocks[ib_idx] = {**ib, "text": new_text}
@@ -5386,6 +5666,7 @@ def enforce_context_budget(
     *,
     keep_recent_turns: int = 1,
     protected_files: Iterable[str] | None = None,
+    archive_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """H-81(b): shrink an oversized outbound payload's context before egress.
 
@@ -5413,7 +5694,10 @@ def enforce_context_budget(
         messages = compacted
     if estimate_messages_tokens(messages) > max_tokens:
         compacted, _stats = compact_context_window(
-            messages, max_context_tokens=max_tokens, protected_files=protected_files
+            messages,
+            max_context_tokens=max_tokens,
+            protected_files=protected_files,
+            archive_dir=archive_dir,
         )
         payload["messages"] = compacted
     return payload

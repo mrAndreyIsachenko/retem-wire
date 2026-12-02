@@ -28,3 +28,21 @@ id = "latest-trace"
 title = "Harness: Inspect Latest Trace Tree"
 contexts = ["workspace"]
 command = ["harness", "trace", "--no-sync"]
+
+[[panes]]
+id = "doctor"
+title = "Harness Health Doctor"
+placement = "overlay"
+command = ["harness", "doctor"]
+
+[[actions]]
+id = "doctor"
+title = "Harness: Health Doctor"
+contexts = ["workspace"]
+command = ["harness", "doctor"]
+
+[[actions]]
+id = "resume-escalate"
+title = "Harness: Resume & Escalate Last Failed"
+contexts = ["workspace"]
+command = ["harness", "resume", "@last-failed", "--escalate"]

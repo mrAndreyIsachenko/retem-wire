@@ -8,13 +8,16 @@ record itself does not carry.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import re
 import shutil
+import sqlite3
 import statistics
 import tempfile
+import threading
 import time
 from collections import Counter
 from collections.abc import Sequence
@@ -35,11 +38,16 @@ __all__ = [
     "scan_state_runs",
     "format_state_stats_markdown",
     "compute_state_insights",
+    "StateRunIndex",
+    "resolve_run_target",
     "build_repo_memory_hint",
     "format_state_insights_markdown",
     "simulate_replay",
     "format_replay_markdown",
     "export_sml_dataset",
+    "run_doctor",
+    "format_doctor_markdown",
+    "format_run_provenance",
     "purge_ephemeral_test_runs",
     "backfill_salvaged_runs",
     "backfill_repair_lessons",
@@ -797,6 +805,439 @@ def compute_state_insights(
     return insights
 
 
+_INDEX_COLUMNS = (
+    "run_id",
+    "dir_mtime_ns",
+    "result_mtime_ns", "result_ctime_ns", "result_size", "result_ino",
+    "recon_mtime_ns", "recon_ctime_ns", "recon_size", "recon_ino",
+    "task_mtime_ns", "task_ctime_ns", "task_size", "task_ino",
+    "traces_mtime_ns", "traces_ctime_ns", "traces_size", "traces_ino",
+    "corrupt_reason", "is_ephemeral", "task_id", "has_task_dir",
+    "project", "directory", "model", "mode", "status", "reason",
+    "salvaged_from", "started_at", "finished_at", "duration_seconds",
+    "steps", "cost", "observed_cost", "micro_repair_attempted",
+    "zero_edit", "plugin_inactive", "editable_files_json",
+    "tool_errors_json", "reads_before_edit",
+)
+
+_INDEX_SCHEMA = """
+CREATE TABLE IF NOT EXISTS run_index (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    dir_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    result_mtime_ns INTEGER NOT NULL,
+    result_ctime_ns INTEGER NOT NULL,
+    result_size INTEGER NOT NULL,
+    result_ino INTEGER NOT NULL,
+    recon_mtime_ns INTEGER NOT NULL,
+    recon_ctime_ns INTEGER NOT NULL,
+    recon_size INTEGER NOT NULL,
+    recon_ino INTEGER NOT NULL,
+    task_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    task_ctime_ns INTEGER NOT NULL DEFAULT 0,
+    task_size INTEGER NOT NULL DEFAULT 0,
+    task_ino INTEGER NOT NULL DEFAULT 0,
+    traces_mtime_ns INTEGER NOT NULL DEFAULT 0,
+    traces_ctime_ns INTEGER NOT NULL DEFAULT 0,
+    traces_size INTEGER NOT NULL DEFAULT 0,
+    traces_ino INTEGER NOT NULL DEFAULT 0,
+    corrupt_reason TEXT,
+    is_ephemeral INTEGER NOT NULL DEFAULT 0,
+    task_id TEXT,
+    has_task_dir INTEGER NOT NULL DEFAULT 0,
+    project TEXT,
+    directory TEXT,
+    model TEXT,
+    mode TEXT,
+    status TEXT,
+    reason TEXT,
+    salvaged_from TEXT,
+    started_at REAL,
+    finished_at REAL,
+    duration_seconds REAL,
+    steps INTEGER,
+    cost REAL,
+    observed_cost REAL,
+    micro_repair_attempted INTEGER,
+    zero_edit INTEGER,
+    plugin_inactive INTEGER,
+    editable_files_json TEXT,
+    tool_errors_json TEXT,
+    reads_before_edit INTEGER
+)
+"""
+
+_INDEX_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS idx_run_task ON run_index(task_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_run_project ON run_index(project, started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_run_started ON run_index(started_at)",
+    "CREATE INDEX IF NOT EXISTS idx_run_status ON run_index(status, started_at)",
+)
+
+# lstat signature columns compared against the stored row, in schema order.
+_SIGNATURE_SELECT = (
+    "dir_mtime_ns,"
+    "result_mtime_ns, result_ctime_ns, result_size, result_ino,"
+    "recon_mtime_ns, recon_ctime_ns, recon_size, recon_ino,"
+    "task_mtime_ns, task_ctime_ns, task_size, task_ino,"
+    "traces_mtime_ns, traces_ctime_ns, traces_size, traces_ino"
+)
+
+
+class StateRunIndex:
+    """Incremental SQLite index over ``<state_dir>/runs/*``.
+
+    The authoritative FinOps records stay ``result.json`` and
+    ``billing-reconciliation.json`` on disk; this index only caches directory
+    metadata plus the cheap summary columns so warm lookups avoid walking the
+    whole run tree.
+    """
+
+    def __init__(self, state_dir: str | Path):
+        self.state_dir = Path(state_dir)
+        self.path = self.state_dir / "index.sqlite"
+        self._conn: sqlite3.Connection | None = None
+        self.last_parsed = 0
+
+    _INIT_LOCK = threading.Lock()
+    _BOOTSTRAPPED: set[tuple[str, int]] = set()
+
+    def connection(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.state_dir / "index.sqlite.lock"
+        with self._INIT_LOCK:
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                existed = self.path.exists()
+                conn = sqlite3.connect(
+                    str(self.path), timeout=3.0, isolation_level=None, check_same_thread=False
+                )
+                try:
+                    conn.row_factory = sqlite3.Row
+                    if not existed:
+                        try:
+                            os.chmod(self.path, 0o600)
+                        except OSError:
+                            pass
+                    conn.execute("PRAGMA busy_timeout = 3000")
+                    ino = self.path.stat().st_ino if self.path.exists() else 0
+                    key = (str(self.path.resolve()), ino)
+                    if key not in self._BOOTSTRAPPED:
+                        conn.execute("PRAGMA journal_mode = WAL")
+                        cols = {r[1]: r[3] for r in conn.execute("PRAGMA table_info(run_index)")}
+                        if "run_id" in cols and cols["run_id"] == 0:
+                            conn.execute("DROP TABLE IF EXISTS run_index")
+                        conn.execute(_INDEX_SCHEMA)
+                        for statement in _INDEX_INDEXES:
+                            conn.execute(statement)
+                        self._BOOTSTRAPPED.add((str(self.path.resolve()), self.path.stat().st_ino))
+                except Exception:
+                    conn.close()
+                    raise
+            finally:
+                os.close(lock_fd)
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    @staticmethod
+    def _lstat4(path: Path) -> tuple[int, int, int, int]:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            if os.path.islink(path):
+                raise
+            return (0, 0, 0, 0)
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+
+    @staticmethod
+    def _num(value) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) else None
+
+    def _parse(self, run_dir: Path, result: dict | None = None) -> dict:
+        """Extract indexable summary columns from one run directory."""
+        from harness.sandbox import resolve_project_identity
+
+        row: dict = {column: None for column in _INDEX_COLUMNS}
+        row["corrupt_reason"] = None
+        try:
+            task_path = run_dir / "task.json"
+            task = {}
+            if task_path.is_file():
+                task = json.loads(task_path.read_text(encoding="utf-8"))
+            if not isinstance(task, dict):
+                task = {}
+        except (OSError, UnicodeDecodeError, ValueError):
+            task = {}
+
+        task_dir = str(
+            task.get("origin_directory")
+            or task.get("directory")
+            or task.get("task_dir")
+            or ""
+        )
+        files: list[str] = []
+        for key in ("origin_files", "files"):
+            value = task.get(key)
+            if isinstance(value, (list, tuple)):
+                files.extend(str(item) for item in value if item)
+        if not files:
+            value = (result or {}).get("files")
+            if isinstance(value, (list, tuple)):
+                files.extend(str(item) for item in value if item)
+        row["editable_files_json"] = json.dumps(list(dict.fromkeys(files)))
+        row["has_task_dir"] = 1 if task_dir else 0
+        row["directory"] = task_dir or None
+        if task_dir:
+            try:
+                project, _ = resolve_project_identity(task_dir, files)
+            except (OSError, ValueError):
+                project = None
+            row["project"] = project
+
+        try:
+            spans = _load_tool_spans(run_dir)
+        except OSError:
+            spans = []
+        tool_errors: Counter[tuple[str, str]] = Counter()
+        reads_before_edit: int | None = None
+        for span in spans:
+            if span.get("status") != "ERROR":
+                continue
+            attrs = span.get("attributes") or {}
+            if not isinstance(attrs, dict):
+                attrs = {}
+            tool_name = str(attrs.get("tool.name") or span.get("name") or "unknown")
+            error_text = str(
+                attrs.get("output.value")
+                or attrs.get("error.message")
+                or span.get("status_message")
+                or "error"
+            )
+            error_prefix = error_text.splitlines()[0][:80] if error_text else "error"
+            tool_errors[(tool_name, error_prefix)] += 1
+        reads = 0
+        seen_edit = False
+        for span in spans:
+            attrs = span.get("attributes") or {}
+            if not isinstance(attrs, dict):
+                attrs = {}
+            tool_name = str(attrs.get("tool.name") or span.get("name") or "unknown").lower()
+            if tool_name in _EDIT_TOOL_NAMES:
+                seen_edit = True
+                break
+            if tool_name in _READ_TOOL_NAMES:
+                reads += 1
+        if seen_edit:
+            reads_before_edit = reads
+        row["tool_errors_json"] = json.dumps(
+            [[tool, error, count] for (tool, error), count in tool_errors.most_common()]
+        )
+        row["reads_before_edit"] = reads_before_edit
+        return row
+
+    def _summary(self, run_dir: Path, result: dict) -> dict:
+        row = self._parse(run_dir, result)
+        row["is_ephemeral"] = 1 if _is_ephemeral_test_run(result) else 0
+        row["task_id"] = result.get("task_id")
+        row["model"] = result.get("model")
+        row["mode"] = result.get("mode")
+        row["status"] = result.get("status")
+        row["reason"] = result.get("reason")
+        row["salvaged_from"] = result.get("salvaged_from")
+        row["started_at"] = self._num(result.get("started_at"))
+        row["finished_at"] = self._num(result.get("finished_at"))
+        row["duration_seconds"] = self._num(result.get("duration_seconds"))
+        steps = result.get("steps")
+        row["steps"] = int(steps) if isinstance(steps, int) and not isinstance(steps, bool) else None
+        row["cost"] = self._num(result.get("cost"))
+        row["observed_cost"] = self._num(result.get("observed_cost"))
+        row["micro_repair_attempted"] = 1 if bool(result.get("micro_repair_attempted")) else 0
+        before = result.get("hashes_before")
+        after = result.get("hashes_after")
+        row["zero_edit"] = 1 if (
+            result.get("status") not in ("validation_passed_review_required", "patch_ready_review_required")
+            and isinstance(before, dict)
+            and isinstance(after, dict)
+            and bool(before)
+            and after == before
+        ) else 0
+        row["plugin_inactive"] = 1 if (
+            bool((result.get("guard_heartbeat") or {}).get("inactive_warning"))
+            or "guard_plugin_inactive" in (result.get("health_warnings") or ())
+        ) else 0
+        return row
+
+    def sync(self, state_dir: str | Path | None = None) -> None:
+        if state_dir is not None:
+            self.state_dir = Path(state_dir)
+            self.path = self.state_dir / "index.sqlite"
+            self.close()
+        self.last_parsed = 0
+        runs_dir = self.state_dir / "runs"
+        if not runs_dir.is_dir():
+            return
+        conn = self.connection()
+
+        existing: dict[str, tuple] = {}
+        for stored in conn.execute(
+            f"SELECT run_id, {_SIGNATURE_SELECT} FROM run_index"
+        ):
+            if stored[0] is None:
+                continue
+            existing[str(stored[0])] = tuple(int(v or 0) for v in stored[1:])
+
+        pending: list[tuple[str, Path, tuple]] = []
+        stale: set[str] = set()
+        seen: set[str] = set()
+        try:
+            entries = list(os.scandir(runs_dir))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            run_id = entry.name
+            seen.add(run_id)
+            run_dir = Path(entry.path)
+            res_path = run_dir / "result.json"
+            try:
+                dir_ns = entry.stat(follow_symlinks=False).st_mtime_ns
+                res4 = self._lstat4(res_path)
+            except OSError:
+                continue
+            if res4 == (0, 0, 0, 0) and not os.path.islink(res_path):
+                if run_id in existing:
+                    stale.add(run_id)
+                continue
+            try:
+                signature = (
+                    dir_ns,
+                    *res4,
+                    *self._lstat4(run_dir / "billing-reconciliation.json"),
+                    *self._lstat4(run_dir / "task.json"),
+                    *self._lstat4(run_dir / "traces.jsonl"),
+                )
+            except OSError:
+                continue
+            previous = existing.get(run_id)
+            if previous is None or previous != signature:
+                pending.append((run_id, run_dir, signature))
+
+        # Drop rows for run directories that no longer exist on disk, so
+        # stale corruption markers never outlive the journal they describe.
+        for run_id in set(existing) - seen:
+            stale.add(run_id)
+
+        if not pending and not stale:
+            return
+
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.Error:
+            return
+        try:
+            for run_id, run_dir, signature in pending:
+                res_path = run_dir / "result.json"
+                try:
+                    current = (
+                        os.lstat(run_dir).st_mtime_ns,
+                        *self._lstat4(res_path),
+                        *self._lstat4(run_dir / "billing-reconciliation.json"),
+                        *self._lstat4(run_dir / "task.json"),
+                        *self._lstat4(run_dir / "traces.jsonl"),
+                    )
+                except OSError:
+                    if not os.path.lexists(res_path):
+                        conn.execute("DELETE FROM run_index WHERE run_id = ?", (run_id,))
+                    continue
+                if not os.path.lexists(res_path):
+                    conn.execute("DELETE FROM run_index WHERE run_id = ?", (run_id,))
+                    continue
+                if current != signature:
+                    signature = current
+                values = self._load_row(run_dir, signature)
+                if values is None:
+                    continue
+                placeholders = ", ".join("?" for _ in _INDEX_COLUMNS)
+                updates = ", ".join(
+                    f"{column} = excluded.{column}"
+                    for column in _INDEX_COLUMNS
+                    if column != "run_id"
+                )
+                conn.execute(
+                    f"INSERT INTO run_index ({', '.join(_INDEX_COLUMNS)}) "
+                    f"VALUES ({placeholders}) ON CONFLICT(run_id) DO UPDATE SET {updates}",
+                    values,
+                )
+            for run_id in stale:
+                if not os.path.lexists(runs_dir / run_id / "result.json"):
+                    conn.execute("DELETE FROM run_index WHERE run_id = ?", (run_id,))
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+
+    def _load_row(self, run_dir: Path, signature: tuple) -> tuple | None:
+        res_path = run_dir / "result.json"
+        self.last_parsed += 1
+        try:
+            if res_path.is_symlink() or res_path.is_dir():
+                raise OSError("not a regular file")
+            result = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            summary = {column: None for column in _INDEX_COLUMNS}
+            summary["corrupt_reason"] = "unreadable_cost_journal"
+            summary["editable_files_json"] = json.dumps([])
+            summary["tool_errors_json"] = json.dumps([])
+            summary["is_ephemeral"] = 0
+            summary["has_task_dir"] = 0
+        else:
+            if not isinstance(result, dict):
+                summary = {column: None for column in _INDEX_COLUMNS}
+                summary["corrupt_reason"] = "invalid_cost_journal"
+                summary["editable_files_json"] = json.dumps([])
+                summary["tool_errors_json"] = json.dumps([])
+                summary["is_ephemeral"] = 0
+                summary["has_task_dir"] = 0
+            else:
+                summary = self._summary(run_dir, result)
+        summary["run_id"] = run_dir.name
+        signature_map = dict(zip(_SIGNATURE_SELECT.replace(" ", "").split(","), signature))
+        for key, value in signature_map.items():
+            summary[key] = int(value)
+        return tuple(summary.get(column) for column in _INDEX_COLUMNS)
+
+    def rows(self, where: str = "", params: tuple = (), *, order: str | None = None) -> list[sqlite3.Row]:
+        conn = self.connection()
+        query = "SELECT * FROM run_index"
+        if where:
+            query += f" WHERE {where}"
+        if order:
+            query += f" ORDER BY {order}"
+        return list(conn.execute(query, params))
+
+
 def compute_rolling_slo_health(
     state_dir: str | Path,
     *,
@@ -810,13 +1251,51 @@ def compute_rolling_slo_health(
     emits threshold warnings; ``guard_plugin_inactive`` escalates immediately
     regardless of sample size.
     """
-    records = [
-        (run_dir, result)
-        for run_dir, result in _iter_run_records(state_dir, days=None, now=now)
-        if result.get("mode") != "command"
-        and result.get("status") != "configuration_verified_no_model_call"
-    ]
-    recent = [res for _, res in records[-window:]]
+    try:
+        index = StateRunIndex(state_dir)
+        index.sync()
+        rows = index.rows(
+            where=(
+                "run_id IS NOT NULL AND corrupt_reason IS NULL AND is_ephemeral = 0 AND "
+                "(mode IS NULL OR mode != 'command') AND "
+                "(status IS NULL OR status NOT IN ('configuration_verified_no_model_call', 'pending'))"
+            ),
+            order="dir_mtime_ns ASC",
+        )
+        records = [
+            {
+                "status": row["status"],
+                "salvaged_from": row["salvaged_from"],
+                "micro_repair_attempted": bool(row["micro_repair_attempted"]),
+                "zero_edit": bool(row["zero_edit"]),
+                "plugin_inactive": bool(row["plugin_inactive"]),
+            }
+            for row in rows
+        ]
+    except (sqlite3.Error, OSError):
+        records = [
+            {
+                "status": result.get("status"),
+                "salvaged_from": result.get("salvaged_from"),
+                "micro_repair_attempted": bool(result.get("micro_repair_attempted")),
+                "zero_edit": (
+                    result.get("status")
+                    not in ("validation_passed_review_required", "patch_ready_review_required")
+                    and isinstance(result.get("hashes_before"), dict)
+                    and isinstance(result.get("hashes_after"), dict)
+                    and bool(result.get("hashes_before"))
+                    and result.get("hashes_after") == result.get("hashes_before")
+                ),
+                "plugin_inactive": (
+                    bool((result.get("guard_heartbeat") or {}).get("inactive_warning"))
+                    or "guard_plugin_inactive" in (result.get("health_warnings") or ())
+                ),
+            }
+            for _, result in _iter_run_records(state_dir, days=None, now=now)
+            if result.get("mode") != "command"
+            and result.get("status") != "configuration_verified_no_model_call"
+        ]
+    recent = records[-window:]
     n = len(recent)
 
     def _rate(count: int) -> float:
@@ -835,21 +1314,8 @@ def compute_rolling_slo_health(
         if r.get("status") in ("validation_passed_review_required", "patch_ready_review_required")
     )
     salvaged = sum(1 for r in recent if bool(r.get("salvaged_from")))
-    zero_edit = sum(
-        1
-        for r in recent
-        if r.get("status") not in ("validation_passed_review_required", "patch_ready_review_required")
-        and isinstance(r.get("hashes_before"), dict)
-        and isinstance(r.get("hashes_after"), dict)
-        and bool(r.get("hashes_before"))
-        and r.get("hashes_after") == r.get("hashes_before")
-    )
-    plugin_inactive = sum(
-        1
-        for r in recent
-        if bool((r.get("guard_heartbeat") or {}).get("inactive_warning"))
-        or "guard_plugin_inactive" in (r.get("health_warnings") or ())
-    )
+    zero_edit = sum(1 for r in recent if r.get("zero_edit"))
+    plugin_inactive = sum(1 for r in recent if r.get("plugin_inactive"))
 
     clean_first_pass_rate = _rate(clean_first_pass)
     overall_pass_rate = _rate(overall_pass)
@@ -1028,88 +1494,147 @@ def build_repo_memory_hint(
     reads-before-first-edit ratio) and returns a prompt suffix, or ``''`` when
     nothing recurred at least ``min_occurrences`` times.
     """
-    records = list(_iter_run_records(state_dir))
-    if not records:
-        return ""
-
-    selected: list[tuple[Path, dict]] = []
-    want_project: str | None = None
-    if directory is not None:
+    entries: list[dict] = []
+    try:
+        index = StateRunIndex(state_dir)
+        index.sync()
+        rows = index.rows(
+            where=(
+                "corrupt_reason IS NULL AND is_ephemeral = 0 "
+                "AND (status IS NULL OR status != 'configuration_verified_no_model_call')"
+            ),
+            order="dir_mtime_ns ASC",
+        )
+        for row in rows:
+            try:
+                tool_errors = json.loads(row["tool_errors_json"] or "[]")
+            except ValueError:
+                tool_errors = []
+            entries.append(
+                {
+                    "status": row["status"],
+                    "reason": row["reason"],
+                    "project": row["project"],
+                    "has_task_dir": bool(row["has_task_dir"]),
+                    "tool_errors": tool_errors,
+                    "reads_before_edit": row["reads_before_edit"],
+                }
+            )
+    except (sqlite3.Error, OSError):
+        # Read-only state dir (or an unwritable index): fall back to parsing
+        # result.json directly, preserving the H-84 project isolation rules.
         from harness.sandbox import resolve_project_identity
-        want_project, _ = resolve_project_identity(directory)
-        saw_any_task_dir = False
-        for run_dir, result in records:
+        for run_dir, result in _iter_run_records(state_dir):
             try:
                 task_path = run_dir / "task.json"
-                if not task_path.is_file():
-                    continue
-                with task_path.open("r", encoding="utf-8") as handle:
-                    task = json.load(handle)
+                task = (
+                    json.loads(task_path.read_text(encoding="utf-8"))
+                    if task_path.is_file()
+                    else {}
+                )
             except (OSError, ValueError):
-                continue
+                task = {}
             if not isinstance(task, dict):
-                continue
-            task_dir = str(task.get("origin_directory") or task.get("directory") or task.get("task_dir") or "")
-            if not task_dir:
+                task = {}
+            task_dir = str(
+                task.get("origin_directory")
+                or task.get("directory")
+                or task.get("task_dir")
+                or ""
+            )
+            project = None
+            if task_dir:
+                try:
+                    project, _ = resolve_project_identity(
+                        task_dir,
+                        files=task.get("origin_files") or task.get("files") or (),
+                    )
+                except (OSError, ValueError):
+                    project = None
+            tool_errors: Counter[tuple[str, str]] = Counter()
+            reads_sample = None
+            spans = _load_tool_spans(run_dir)
+            for span in spans:
+                if span.get("status") != "ERROR":
+                    continue
+                attrs = span.get("attributes") or {}
+                if not isinstance(attrs, dict):
+                    attrs = {}
+                tool_name = str(attrs.get("tool.name") or span.get("name") or "unknown")
+                error_text = str(
+                    attrs.get("output.value")
+                    or attrs.get("error.message")
+                    or span.get("status_message")
+                    or "error"
+                )
+                error_prefix = error_text.splitlines()[0][:80] if error_text else "error"
+                tool_errors[(tool_name, error_prefix)] += 1
+            reads = 0
+            seen_edit = False
+            for span in spans:
+                attrs = span.get("attributes") or {}
+                if not isinstance(attrs, dict):
+                    attrs = {}
+                lowered = str(attrs.get("tool.name") or span.get("name") or "unknown").lower()
+                if lowered in _EDIT_TOOL_NAMES:
+                    seen_edit = True
+                    break
+                if lowered in _READ_TOOL_NAMES:
+                    reads += 1
+            if seen_edit:
+                reads_sample = reads
+            entries.append(
+                {
+                    "status": result.get("status"),
+                    "reason": result.get("reason"),
+                    "project": project,
+                    "has_task_dir": bool(task_dir),
+                    "tool_errors": [[t, e, c] for (t, e), c in tool_errors.most_common()],
+                    "reads_before_edit": reads_sample,
+                }
+            )
+
+    if not entries:
+        return ""
+
+    selected: list[dict] = []
+    if directory is not None:
+        from harness.sandbox import resolve_project_identity as _resolve_project
+        want_project, _ = _resolve_project(directory)
+        saw_any_task_dir = False
+        for entry in entries:
+            if not entry["has_task_dir"]:
                 continue
             saw_any_task_dir = True
-            run_project, _ = resolve_project_identity(
-                task_dir, files=task.get("origin_files") or task.get("files") or ()
-            )
-            if run_project == want_project:
-                selected.append((run_dir, result))
+            if entry["project"] == want_project:
+                selected.append(entry)
         if len(selected) < min_occurrences:
             if not saw_any_task_dir:
-                selected = records
+                selected = entries
             else:
                 # H-84: never fall back to unrelated workspace runs — a new
                 # project (e.g. Small Model Lab) must not inherit global stats.
                 return ""
     else:
-        selected = records
+        selected = entries
 
     blocked_counter: Counter[str] = Counter()
     tool_error_counter: Counter[tuple[str, str]] = Counter()
     reads_before_edit_samples: list[int] = []
 
-    for run_dir, result in selected:
-        if str(result.get("status") or "") == "blocked":
-            blocked_counter[str(result.get("reason") or "unknown")] += 1
+    for entry in selected:
+        if str(entry.get("status") or "") == "blocked":
+            blocked_counter[str(entry.get("reason") or "unknown")] += 1
 
-        spans = _load_tool_spans(run_dir)
-        if not spans:
-            continue
-        for span in spans:
-            if span.get("status") != "ERROR":
+        for item in entry.get("tool_errors") or []:
+            try:
+                tool_name, error_prefix, count = item
+            except (TypeError, ValueError):
                 continue
-            attrs = span.get("attributes") or {}
-            if not isinstance(attrs, dict):
-                attrs = {}
-            tool_name = str(attrs.get("tool.name") or span.get("name") or "unknown")
-            error_text = str(
-                attrs.get("output.value")
-                or attrs.get("error.message")
-                or span.get("status_message")
-                or "error"
-            )
-            error_prefix = error_text.splitlines()[0][:80] if error_text else "error"
-            tool_error_counter[(tool_name, error_prefix)] += 1
+            tool_error_counter[(str(tool_name), str(error_prefix))] += int(count)
 
-        reads = 0
-        seen_edit = False
-        for span in spans:
-            attrs = span.get("attributes") or {}
-            if not isinstance(attrs, dict):
-                attrs = {}
-            tool_name = str(attrs.get("tool.name") or span.get("name") or "unknown")
-            lowered = tool_name.lower()
-            if lowered in _EDIT_TOOL_NAMES:
-                seen_edit = True
-                break
-            if lowered in _READ_TOOL_NAMES:
-                reads += 1
-        if seen_edit:
-            reads_before_edit_samples.append(reads)
+        if entry.get("reads_before_edit") is not None:
+            reads_before_edit_samples.append(int(entry["reads_before_edit"]))
 
     bullets: list[str] = []
     _GENERIC_NON_ACTIONABLE_REASONS = frozenset(
@@ -2419,6 +2944,117 @@ def _transcript_message_text(msg: dict) -> str:
     return "\n".join(parts)
 
 
+def resolve_run_target(state_dir: str | Path, target: str | Path | None = "@latest") -> Path:
+    """Resolve a run selector (id, task id, hex prefix, path, or @-symbol) to a run dir."""
+    from harness.proxy import GuardError
+
+    if target is None:
+        target = "@latest"
+    if isinstance(target, str) and target.strip() in ("", ".", ".."):
+        raise GuardError("run_target_not_found")
+    if isinstance(target, Path) or (
+        isinstance(target, str) and ("/" in target or "\\" in target)
+    ):
+        p = Path(target)
+        if p.name == "result.json":
+            p = p.parent
+        if (p / "result.json").is_file():
+            return p.resolve()
+        raise GuardError("run_target_not_found")
+    if isinstance(target, str) and (Path(target) / "result.json").is_file():
+        return Path(target).resolve()
+    runs_dir = Path(state_dir) / "runs"
+    if not runs_dir.is_dir():
+        raise GuardError("run_target_not_found")
+
+    def _recency_key(res, mtime_ns):
+        sa = res.get("started_at")
+        if isinstance(sa, (int, float)) and not isinstance(sa, bool) and math.isfinite(sa):
+            primary = float(sa)
+        else:
+            primary = mtime_ns / 1e9
+        return (primary, mtime_ns)
+
+    entries = []
+    for d in runs_dir.iterdir():
+        res_path = d / "result.json"
+        if not res_path.is_file():
+            continue
+        try:
+            res = json.loads(res_path.read_text(encoding="utf-8"))
+            mtime_ns = res_path.stat().st_mtime_ns
+        except (OSError, ValueError):
+            continue
+        if isinstance(res, dict):
+            entries.append((d, res, mtime_ns))
+
+    if target in ("@latest", "@last-failed", "@last-passed"):
+        pool = []
+        for d, res, mtime_ns in entries:
+            if _is_ephemeral_test_run(res):
+                continue
+            if res.get("status") == "configuration_verified_no_model_call":
+                continue
+            if target == "@last-failed" and res.get("status") != "blocked":
+                continue
+            if target == "@last-passed" and res.get("status") not in _RESOLVED_STATUSES:
+                continue
+            pool.append((d, res, mtime_ns))
+        if not pool:
+            raise GuardError("run_target_not_found")
+        return max(pool, key=lambda x: _recency_key(x[1], x[2]))[0].resolve()
+
+    exact_id_entry = None
+    task_entries = []
+    hex_prefix_entries = []
+    prefix_match = re.fullmatch(r"[0-9a-f]{8,32}", target)
+    for d, res, mtime_ns in entries:
+        if d.name == target:
+            exact_id_entry = (d, res, mtime_ns)
+        if res.get("task_id") == target:
+            task_entries.append((d, res, mtime_ns))
+        if (
+            prefix_match
+            and re.fullmatch(r"[0-9a-f]{32}", d.name)
+            and d.name.startswith(target)
+            and res.get("status") != "configuration_verified_no_model_call"
+        ):
+            hex_prefix_entries.append((d, res, mtime_ns))
+    non_check_task = [
+        e for e in task_entries if e[1].get("status") != "configuration_verified_no_model_call"
+    ]
+    check_only_task = [
+        e for e in task_entries if e[1].get("status") == "configuration_verified_no_model_call"
+    ]
+    id_pool = []
+    if exact_id_entry is not None and not (
+        exact_id_entry[1].get("status") == "configuration_verified_no_model_call"
+        and non_check_task
+    ):
+        id_pool.append(exact_id_entry)
+    for e in hex_prefix_entries:
+        if e not in id_pool:
+            id_pool.append(e)
+    real_task = [e for e in non_check_task if not _is_ephemeral_test_run(e[1])]
+    real_id = [e for e in id_pool if not _is_ephemeral_test_run(e[1])]
+    if real_task or real_id:
+        non_check_task = real_task
+        id_pool = real_id
+    if non_check_task and any(e[1].get("task_id") != target for e in id_pool):
+        raise GuardError("ambiguous_run_target")
+    if non_check_task:
+        return max(non_check_task, key=lambda e: _recency_key(e[1], e[2]))[0].resolve()
+    if check_only_task and exact_id_entry is None:
+        raise GuardError("run_target_not_found")
+    if exact_id_entry is not None:
+        return exact_id_entry[0].resolve()
+    if len(id_pool) == 1:
+        return id_pool[0][0].resolve()
+    if len(id_pool) > 1:
+        raise GuardError("ambiguous_run_target")
+    raise GuardError("run_target_not_found")
+
+
 def search_run_transcript(
     messages: Sequence[dict],
     query: str,
@@ -2504,3 +3140,652 @@ def search_run_transcript(
         out["is_direct_hit"] = idx in direct
         results.append(out)
     return results
+
+
+def _doctor_active_entries(section) -> list[tuple[str | None, dict]]:
+    """Normalize a provider-health section into ``(name, entry)`` pairs."""
+    pairs: list[tuple[str | None, dict]] = []
+    if isinstance(section, dict):
+        for name, entry in section.items():
+            if isinstance(entry, dict):
+                pairs.append((str(name), entry))
+            elif isinstance(entry, (int, float)) and not isinstance(entry, bool):
+                pairs.append((str(name), {"expiry": float(entry)}))
+    elif isinstance(section, list):
+        for entry in section:
+            if isinstance(entry, dict):
+                name = entry.get("provider") or entry.get("model") or entry.get("name")
+                pairs.append((str(name) if name else None, entry))
+    return pairs
+
+
+def _doctor_expiry(entry: dict) -> float | None:
+    for key in ("expiry", "expires_at", "until", "expires"):
+        value = entry.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return None
+
+
+# Statuses that count as a verified, shippable run for provenance output.
+_VERIFIED_STATUSES = PASS_STATUSES | frozenset({"salvaged", "repaired"})
+
+
+def _doctor_percentile(values: Sequence[float], pct: float) -> float:
+    vals = sorted(float(v) for v in values)
+    if not vals:
+        return 0.0
+    rank = int(round(pct / 100.0 * len(vals))) - 1
+    rank = max(0, min(len(vals) - 1, rank))
+    return round(vals[rank], 4)
+
+
+def _doctor_provider_health(state_path: Path, now_ts: float) -> dict:
+    """Read ``provider_health.json`` directly for active pins and degradations."""
+    result: dict = {"path": str(state_path), "sticky": [], "degraded": []}
+    if not state_path.is_file():
+        return result
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return result
+    if not isinstance(data, dict):
+        return result
+    sections = (
+        ("sticky", ("sticky", "sticky_pins", "pins")),
+        ("degraded", ("degraded", "degraded_providers", "degradations")),
+    )
+    for label, keys in sections:
+        seen: set[int] = set()
+        for key in keys:
+            section = data.get(key)
+            if section is None:
+                continue
+            for name, entry in _doctor_active_entries(section):
+                expiry = _doctor_expiry(entry)
+                if expiry is None or expiry <= now_ts:
+                    continue
+                if id(entry) in seen:
+                    continue
+                seen.add(id(entry))
+                item = dict(entry)
+                item["name"] = name or entry.get("provider") or entry.get("model")
+                item["ttl_remaining_s"] = round(expiry - now_ts, 3)
+                result[label].append(item)
+    return result
+
+
+def _doctor_provider_latency(state_dir: Path, now_ts: float, days: int) -> list[dict]:
+    """Aggregate LLM span durations from ``requests.json`` proxy telemetry."""
+    cutoff = now_ts - days * 86400.0
+    buckets: dict[tuple[str, str], list[float]] = {}
+    runs_dir = state_dir / "runs"
+    if not runs_dir.is_dir():
+        return []
+    for ledger_path in runs_dir.glob("*/requests.json"):
+        try:
+            if ledger_path.parent.stat().st_mtime < cutoff:
+                continue
+            payload = json.loads(ledger_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        proxy = payload.get("proxy") if isinstance(payload.get("proxy"), dict) else {}
+        spans = proxy.get("spans") or payload.get("spans") or []
+        if not isinstance(spans, list):
+            continue
+        for span in spans:
+            if not isinstance(span, dict):
+                continue
+            attrs = span.get("attributes") if isinstance(span.get("attributes"), dict) else {}
+            if attrs.get("openinference.span.kind") != "LLM":
+                continue
+            model = attrs.get("llm.model_name") or attrs.get("model") or span.get("model") or "unknown"
+            provider = attrs.get("llm.provider") or attrs.get("provider") or span.get("provider") or "unknown"
+            duration = None
+            for source in (span, attrs):
+                for key in ("duration_ms", "latency_ms"):
+                    value = source.get(key)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        duration = float(value) / 1000.0
+                        break
+                if duration is not None:
+                    break
+            if duration is None:
+                for source in (span, attrs):
+                    for key in ("duration_s", "latency_s", "elapsed_s"):
+                        value = source.get(key)
+                        if isinstance(value, (int, float)) and not isinstance(value, bool):
+                            duration = float(value)
+                            break
+                    if duration is not None:
+                        break
+            if duration is None:
+                start_ns = span.get("start_time_ns")
+                end_ns = span.get("end_time_ns")
+                if isinstance(start_ns, (int, float)) and isinstance(end_ns, (int, float)):
+                    duration = (float(end_ns) - float(start_ns)) / 1e9
+                else:
+                    start = span.get("start_time")
+                    end = span.get("end_time")
+                    if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+                        duration = float(end) - float(start)
+            if duration is None or duration < 0:
+                continue
+            buckets.setdefault((str(model), str(provider)), []).append(duration)
+    rows = []
+    for (model, provider), durations in buckets.items():
+        rows.append(
+            {
+                "model": model,
+                "provider": provider,
+                "calls": len(durations),
+                "p50_s": _doctor_percentile(durations, 50),
+                "p90_s": _doctor_percentile(durations, 90),
+                "p99_s": _doctor_percentile(durations, 99),
+                "slow_60s_calls": sum(1 for d in durations if d >= 60.0),
+            }
+        )
+    rows.sort(key=lambda row: (-row["calls"], row["provider"], row["model"]))
+    return rows
+
+
+def _doctor_daily_trend(state_dir: Path, days: int, now_ts: float) -> list[dict]:
+    """Aggregate non-command runs per UTC date over the lookback window."""
+    days_map: dict[str, dict] = {}
+    for run_dir, result in _iter_run_records(state_dir, days=days, now=now_ts):
+        if result.get("mode") == "command":
+            continue
+        ts = result.get("finished_at") or result.get("started_at")
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            try:
+                ts = run_dir.stat().st_mtime
+            except OSError:
+                ts = now_ts
+        day = time.strftime("%Y-%m-%d", time.gmtime(float(ts)))
+        bucket = days_map.setdefault(
+            day,
+            {
+                "date": day,
+                "runs": 0,
+                "passed": 0,
+                "pass_rate_pct": 0.0,
+                "salvaged": 0,
+                "worker_timeouts": 0,
+                "cost_usd": 0.0,
+            },
+        )
+        bucket["runs"] += 1
+        if result.get("status") in _RESOLVED_STATUSES:
+            bucket["passed"] += 1
+        if result.get("salvaged") or result.get("status") == "salvaged":
+            bucket["salvaged"] += 1
+        if result.get("worker_timeout") or result.get("reason") == "worker_timeout":
+            bucket["worker_timeouts"] += 1
+        cost = result.get("cost")
+        if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+            cost = result.get("observed_cost") or 0.0
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            bucket["cost_usd"] += float(cost)
+    rows = []
+    for bucket in days_map.values():
+        bucket["pass_rate_pct"] = round(
+            100.0 * bucket["passed"] / bucket["runs"], 2
+        ) if bucket["runs"] else 0.0
+        bucket["cost_usd"] = round(bucket["cost_usd"], 6)
+        rows.append(bucket)
+    rows.sort(key=lambda row: row["date"])
+    return rows
+
+
+def _doctor_pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _doctor_unsettled(state_dir: Path, fix_unsettled: bool) -> tuple[list[str], list[str]]:
+    """Find (and optionally settle) runs whose prior cost was never reconciled."""
+    from harness.finops import resolved_cost
+    from harness.proxy import GuardError
+
+    unsettled: list[str] = []
+    settled: list[str] = []
+    runs_dir = state_dir / "runs"
+    if not runs_dir.is_dir():
+        return unsettled, settled
+    wt_root = state_dir / "worktrees"
+    worktree_names = (
+        {entry.name for entry in wt_root.iterdir() if entry.is_dir()}
+        if wt_root.is_dir()
+        else set()
+    )
+    for res_path in sorted(runs_dir.glob("*/result.json")):
+        # Worktree-linked runs are handled by the orphaned-worktree queue; do
+        # not double-report or settle them from the cost hygiene scan.
+        if res_path.parent.name in worktree_names:
+            continue
+        try:
+            result = json.loads(res_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(result, dict):
+            continue
+        try:
+            resolved_cost(res_path, result)
+            continue
+        except GuardError as exc:
+            if str(exc) != "prior_cost_unknown_reconcile_before_retry":
+                continue
+        except (OSError, ValueError):
+            continue
+        name = res_path.parent.name
+        unsettled.append(name)
+        if fix_unsettled:
+            from harness.finops import settle_unsettled_run_for_operator
+
+            settle_unsettled_run_for_operator(
+                res_path.parent,
+                verified_by="harness_doctor",
+                mapping_source="doctor_fix_unsettled",
+                state=state_dir,
+            )
+            settled.append(name)
+    return unsettled, settled
+
+
+def _doctor_worktrees(state_dir: Path, prune_worktrees: bool):
+    orphaned: list[str] = []
+    pruned: list[str] = []
+    wt_root = state_dir / "worktrees"
+    if not wt_root.is_dir():
+        return orphaned, pruned
+    for wt_path in sorted(p for p in wt_root.iterdir() if p.is_dir()):
+        res_path = state_dir / "runs" / wt_path.name / "result.json"
+        pid = None
+        try:
+            result = json.loads(res_path.read_text(encoding="utf-8"))
+            if isinstance(result, dict):
+                pid = result.get("supervisor_pid")
+        except (OSError, ValueError):
+            pid = None
+        if _doctor_pid_alive(pid):
+            continue
+        orphaned.append(str(wt_path))
+        if prune_worktrees:
+            shutil.rmtree(wt_path, ignore_errors=True)
+            pruned.append(str(wt_path))
+    return orphaned, pruned
+
+
+def _doctor_resumable(state_dir: Path) -> list[dict]:
+    """Up to five most recent blocked tasks whose latest run is blocked."""
+    latest: dict[str, tuple[float, Path, dict]] = {}
+    for run_dir, result in _iter_run_records(state_dir):
+        task_id = result.get("task_id")
+        if not task_id:
+            continue
+        try:
+            mtime = run_dir.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        current = latest.get(str(task_id))
+        if current is None or mtime >= current[0]:
+            latest[str(task_id)] = (mtime, run_dir, result)
+    blocked = [
+        (mtime, run_dir, result)
+        for mtime, run_dir, result in latest.values()
+        if result.get("status") == "blocked"
+    ]
+    blocked.sort(key=lambda entry: entry[0], reverse=True)
+    rows = []
+    for _, run_dir, result in blocked[:5]:
+        task_id = str(result.get("task_id"))
+        rows.append(
+            {
+                "task_id": task_id,
+                "run_id": run_dir.name,
+                "reason": result.get("reason"),
+                "suggested_command": f"harness resume {task_id} --escalate",
+            }
+        )
+    return rows
+
+
+def run_doctor(
+    state_dir: str | Path,
+    *,
+    days: int = 3,
+    fix_unsettled: bool = False,
+    prune_worktrees: bool = False,
+    now: float | None = None,
+) -> dict:
+    """Collect canary, SLO, provider, hygiene, and resumable-task health."""
+    state_path = Path(state_dir)
+    now_ts = time.time() if now is None else float(now)
+
+    canary_path = state_path / "opencode_canary.json"
+    canary: dict = {"present": canary_path.is_file()}
+    if canary["present"]:
+        try:
+            raw_canary = json.loads(canary_path.read_text(encoding="utf-8"))
+            if isinstance(raw_canary, dict):
+                canary.update(raw_canary)
+        except (OSError, ValueError):
+            canary["reason"] = "unreadable_canary"
+
+    rolling_slo = compute_rolling_slo_health(state_path, now=now_ts)
+    daily_trend = _doctor_daily_trend(state_path, days, now_ts)
+    provider_health = _doctor_provider_health(state_path / "provider_health.json", now_ts)
+    provider_latency = _doctor_provider_latency(state_path, now_ts, days)
+    unsettled, settled = _doctor_unsettled(state_path, fix_unsettled)
+    orphaned, pruned = _doctor_worktrees(state_path, prune_worktrees)
+    resumable = _doctor_resumable(state_path)
+
+    return {
+        "state_dir": str(state_path),
+        "days": days,
+        "generated_at": now_ts,
+        "canary": canary,
+        "rolling_slo": rolling_slo,
+        "daily_trend": daily_trend,
+        "provider_health": provider_health,
+        "provider_latency": provider_latency,
+        "unsettled_runs": unsettled,
+        "settled_runs": settled,
+        "orphaned_worktrees": orphaned,
+        "pruned_worktrees": pruned,
+        "resumable_tasks": resumable,
+    }
+
+
+def format_doctor_markdown(report_data: dict) -> str:
+    """Render a doctor report dict as operator-facing Markdown."""
+    data = report_data if isinstance(report_data, dict) else {}
+    lines = ["# Harness Health Doctor", ""]
+
+    canary = data.get("canary") if isinstance(data.get("canary"), dict) else {}
+    lines.append("## Canary")
+    if not canary or not canary.get("present"):
+        lines.append("- Status: missing (`opencode_canary.json` not found)")
+    else:
+        ok = canary.get("ok")
+        lines.append(f"- Status: {'ok' if ok else 'FAILED'}")
+        if canary.get("cli_version") is not None:
+            lines.append(f"- CLI version: {canary.get('cli_version')}")
+        if canary.get("plugin_hash") is not None:
+            lines.append(f"- Plugin hash: {canary.get('plugin_hash')}")
+        if canary.get("syntax_hook_verified") is not None:
+            lines.append(
+                f"- Syntax hook verified: {bool(canary.get('syntax_hook_verified'))}"
+            )
+        if canary.get("reason"):
+            lines.append(f"- Reason: {canary.get('reason')}")
+    lines.append("")
+
+    slo = data.get("rolling_slo") if isinstance(data.get("rolling_slo"), dict) else {}
+    lines.append("## Rolling SLO")
+    if not slo:
+        lines.append("- No SLO data")
+    else:
+        for key in ("status", "samples", "clean_first_pass_rate", "pass_rate",
+                    "salvage_rate", "zero_edit_rate"):
+            if key in slo:
+                lines.append(f"- {key.replace('_', ' ').title()}: {slo[key]}")
+        warnings = slo.get("warnings")
+        if isinstance(warnings, list) and warnings:
+            for warning in warnings:
+                lines.append(f"- WARNING: {warning}")
+    lines.append("")
+
+    lines.append("## Daily Trend")
+    trend = data.get("daily_trend") or []
+    if not isinstance(trend, list) or not trend:
+        lines.append("- No runs in window")
+    else:
+        lines.append(
+            "| Date | Runs | Passed | Pass Rate | Salvaged | Worker Timeouts | Cost USD |"
+        )
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for row in trend:
+            lines.append(
+                "| {date} | {runs} | {passed} | {pass_rate_pct}% | {salvaged} | "
+                "{worker_timeouts} | {cost_usd} |".format(**row)
+            )
+    lines.append("")
+
+    health = data.get("provider_health") if isinstance(data.get("provider_health"), dict) else {}
+    lines.append("## Provider Health & Latency")
+    sticky = health.get("sticky") or []
+    degraded = health.get("degraded") or []
+    if not sticky and not degraded:
+        lines.append("- No active pins or degradations")
+    for item in sticky:
+        sname = item.get('name') or item.get('provider')
+        sprov = item.get('provider')
+        label = f"{sname} -> {sprov}" if (sprov and sprov != sname) else sname
+        lines.append(
+            f"- Sticky: {label} "
+            f"(ttl {item.get('ttl_remaining_s')}s)"
+        )
+    for item in degraded:
+        lines.append(
+            f"- Degraded: {item.get('name') or item.get('provider')} "
+            f"(ttl {item.get('ttl_remaining_s')}s)"
+        )
+    latency = data.get("provider_latency") or []
+    if isinstance(latency, list) and latency:
+        lines.append("")
+        lines.append("| Model | Provider | Calls | p50 s | p90 s | p99 s | Slow >=60s |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for row in latency:
+            lines.append(
+                "| {model} | {provider} | {calls} | {p50_s} | {p90_s} | {p99_s} | "
+                "{slow_60s_calls} |".format(**row)
+            )
+    lines.append("")
+
+    lines.append("## Hygiene & Next Actions")
+    unsettled = data.get("unsettled_runs") or []
+    settled = data.get("settled_runs") or []
+    orphaned = data.get("orphaned_worktrees") or []
+    pruned = data.get("pruned_worktrees") or []
+    resumable = data.get("resumable_tasks") or []
+    if unsettled:
+        lines.append(
+            f"- Unsettled runs: {len(unsettled)} ({', '.join(str(x) for x in unsettled)})"
+        )
+    else:
+        lines.append("- Unsettled runs: 0")
+    if settled:
+        lines.append(f"- Settled by doctor: {', '.join(str(x) for x in settled)}")
+    if orphaned:
+        lines.append(
+            f"- Orphaned worktrees: {len(orphaned)} ({', '.join(str(x) for x in orphaned)})"
+        )
+    else:
+        lines.append("- Orphaned worktrees: 0")
+    if pruned:
+        lines.append(f"- Pruned worktrees: {', '.join(str(x) for x in pruned)}")
+    if resumable:
+        lines.append("")
+        lines.append("### Resumable Tasks")
+        for row in resumable:
+            lines.append(
+                f"- `{row.get('task_id')}` ({row.get('reason') or 'blocked'}): "
+                f"`{row.get('suggested_command')}`"
+            )
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _provenance_trailers(run_id: str, task_id: str, models: Sequence[str],
+                         steps, cost: float) -> dict:
+    return {
+        "Harness-Run": f"{run_id} ({task_id})",
+        "Harness-Model": ", ".join(models) if models else "unknown",
+        "Harness-Steps": str(steps if steps is not None else 0),
+        "Harness-Cost-USD": f"{float(cost):.4f}",
+        "Harness-Validation": "exit 0",
+    }
+
+
+def _provenance_markdown(payload: dict) -> str:
+    lines = ["# Run Provenance", ""]
+    lines.append(f"- Run: {payload.get('run_id')}")
+    lines.append(f"- Task: {payload.get('task_id')}")
+    lines.append(f"- Status: {payload.get('status')}")
+    lines.append(f"- Models: {', '.join(payload.get('models') or []) or 'unknown'}")
+    lines.append(f"- Steps: {payload.get('steps')}")
+    lines.append(f"- Cost USD: {payload.get('cost_usd')}")
+    lines.append("")
+    lines.append("## Changed Files")
+    changed = payload.get("changed_files") or []
+    if changed:
+        for path in changed:
+            lines.append(f"- {path}")
+    else:
+        lines.append("- (none)")
+    lines.append("")
+    lines.append("## Trailers")
+    for key, value in (payload.get("trailers") or {}).items():
+        lines.append(f"{key}: {value}")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_run_provenance(
+    state_dir: str | Path,
+    target: str | Path | None = "@latest",
+    *,
+    plan_id: str | None = None,
+    as_json: bool = False,
+) -> str | dict:
+    """Describe a verified run (or plan) as reviewable provenance and trailers."""
+    from harness.proxy import GuardError
+
+    state_path = Path(state_dir)
+    if plan_id is not None:
+        plan_path = state_path / "plans" / f"{plan_id}.json"
+        try:
+            plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise GuardError("plan_not_found") from None
+        if not isinstance(plan_data, dict):
+            raise GuardError("plan_not_found")
+        if plan_data.get("status") != "succeeded":
+            raise GuardError("unverified_run_cannot_ship")
+        changed: set[str] = set()
+        models: list[str] = []
+        total_steps = 0
+        total_cost = 0.0
+        nodes = plan_data.get("nodes") or []
+        if isinstance(nodes, dict):
+            nodes = list(nodes.values())
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            for path in node.get("changed_files") or node.get("files") or []:
+                changed.add(str(path))
+            before = node.get("hashes_before")
+            after = node.get("hashes_after")
+            if isinstance(after, dict):
+                base = before if isinstance(before, dict) else {}
+                for path, digest in after.items():
+                    if digest != base.get(path):
+                        changed.add(str(path))
+            model = node.get("model")
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
+            steps = node.get("steps")
+            if isinstance(steps, int) and not isinstance(steps, bool):
+                total_steps += steps
+            cost = node.get("cost")
+            if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+                total_cost += float(cost)
+        if isinstance(plan_data.get("total_steps"), int):
+            total_steps = plan_data["total_steps"]
+        if isinstance(plan_data.get("total_cost"), (int, float)):
+            total_cost = float(plan_data["total_cost"])
+        for model in plan_data.get("models") or []:
+            if isinstance(model, str) and model and model not in models:
+                models.append(model)
+        payload = {
+            "run_id": plan_id,
+            "task_id": plan_data.get("task_id") or plan_id,
+            "status": plan_data.get("status"),
+            "models": models,
+            "steps": total_steps,
+            "cost_usd": round(total_cost, 6),
+            "changed_files": sorted(changed),
+            "trailers": _provenance_trailers(
+                plan_id, str(plan_data.get("task_id") or plan_id), models,
+                total_steps, total_cost),
+        }
+        return payload if as_json else _provenance_markdown(payload)
+
+    run_dir = resolve_run_target(state_path, target)
+    try:
+        result = json.loads((run_dir / "result.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise GuardError("run_target_not_found") from None
+    if not isinstance(result, dict) or result.get("status") not in _RESOLVED_STATUSES:
+        raise GuardError("unverified_run_cannot_ship")
+
+    before = result.get("hashes_before") if isinstance(result.get("hashes_before"), dict) else {}
+    after = result.get("hashes_after") if isinstance(result.get("hashes_after"), dict) else {}
+    changed_files = sorted(
+        path for path, digest in after.items() if digest != before.get(path)
+    )
+
+    models: list[str] = []
+    raw_models = result.get("models")
+    if isinstance(raw_models, list):
+        models = [str(m) for m in raw_models if m]
+    if not models:
+        model = result.get("model")
+        if isinstance(model, str) and model:
+            models = [model]
+    steps = result.get("steps")
+    if not isinstance(steps, int) or isinstance(steps, bool):
+        steps = result.get("total_steps")
+    if not isinstance(steps, int) or isinstance(steps, bool):
+        steps = 0
+
+    cost = result.get("cost")
+    if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+        cost = None
+    if cost is None:
+        reconciliation = run_dir / "billing-reconciliation.json"
+        if reconciliation.is_file():
+            try:
+                recon = json.loads(reconciliation.read_text(encoding="utf-8"))
+                value = recon.get("cost") if isinstance(recon, dict) else None
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    cost = float(value)
+            except (OSError, ValueError):
+                pass
+    if cost is None:
+        observed = result.get("observed_cost")
+        cost = float(observed) if isinstance(observed, (int, float)) and not isinstance(observed, bool) else 0.0
+
+    run_id = run_dir.name
+    task_id = str(result.get("task_id") or run_id)
+    payload = {
+        "run_id": run_id,
+        "task_id": task_id,
+        "status": result.get("status"),
+        "models": models,
+        "steps": steps,
+        "cost_usd": round(float(cost), 6),
+        "changed_files": changed_files,
+        "trailers": _provenance_trailers(run_id, task_id, models, steps, float(cost)),
+    }
+    return payload if as_json else _provenance_markdown(payload)

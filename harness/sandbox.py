@@ -63,6 +63,7 @@ from .finops import (
     reconcile_run,
     request_records,
     resolved_cost,
+    settle_unsettled_run_for_operator,
     snapshot,
     verify_db,
     violation,
@@ -71,10 +72,12 @@ from .guards import (audit_patch_for_reward_hacking,
                      build_cross_file_symbol_context, build_file_skeletons,
                      build_read_only_public_skeletons,
                      build_preloaded_file_excerpts, extract_compact_test_failure,
+                     check_allowed_files_syntax,
                      extract_failing_test_excerpts,
                      extract_runtime_assertion_locals)
 from .proxy import OPENROUTER_UPSTREAM, GuardError, openrouter_proxy
-from .report import build_repo_memory_hint, compute_rolling_slo_health
+from .report import (_RESOLVED_STATUSES, StateRunIndex, build_repo_memory_hint,
+                     compute_rolling_slo_health, resolve_run_target)
 from .routing import (DEFAULT_DIFF_CRITIC_MODEL, DEFAULT_MODEL,
                       DEFAULT_REPAIR_MODEL, MODELS,
                       SMART_MODEL, SMART_TIER_MODELS, TEACHER_MODELS, ProviderHealthStore,
@@ -126,8 +129,14 @@ def executable_argv(value):
 
 _PYTEST_PROBE_CACHE: dict[str, bool] = {}
 
+def _canonical_exec_path(p) -> str:
+    path = Path(str(p))
+    if path.is_absolute():
+        return str(path.parent.resolve() / path.name)
+    return shutil.which(str(p)) or str(p)
+
 def _python_has_pytest(python_bin) -> bool:
-    resolved = os.path.realpath(str(python_bin))
+    resolved = _canonical_exec_path(python_bin)
     cached = _PYTEST_PROBE_CACHE.get(resolved)
     if cached is not None:
         return cached
@@ -1269,8 +1278,13 @@ def validate_task(raw):
                 or any(not isinstance(m, str) or m not in _allowed_models for m in cm)):
             raise GuardError('invalid_candidate_models')
     if (t['strategy'] == 'best_of_2' or t['auto_escalate']) and t['candidate_models'] is None:
+        default_esc = (
+            'openrouter/deepseek/deepseek-v4.1-flash-1017'
+            if t['model'] == 'openrouter/z-ai/glm-5.3-flash'
+            else SMART_MODEL
+        )
         t['candidate_models'] = [t['model'],
-                                 t.get('fallback_teacher_model') or 'openrouter/deepseek/deepseek-v4.1-flash-1017']
+                                 t.get('fallback_teacher_model') or default_esc]
     t.setdefault('max_context_tokens', 32000)
     if t['max_context_tokens'] is not None:
         if type(t['max_context_tokens']) is not int or t['max_context_tokens'] < 0:
@@ -1343,7 +1357,7 @@ def validate_task(raw):
         if value > default and (not isinstance(t.get('limit_reason'), str) or not t['limit_reason'].strip()):
             raise GuardError('limit_increase_requires_written_reason')
     if t['mode'] == 'model' and t.get('adaptive_steps', True):
-        t['max_steps'] = min(MAX_STEPS, max(int(t['max_steps']), 4 + 3 * len(t['files'])))
+        t['max_steps'] = min(effective_limits['max_steps'][1], max(int(t['max_steps']), 4 + 3 * len(t['files'])))
     return t
 
 def capture_files(run_dir, files):
@@ -1405,12 +1419,16 @@ def check_patch(task):
     if git('--check').returncode:
         raise GuardError('patch_does_not_apply_cleanly')
 
-def render_guard_plugin(allowed_files=(), read_only_files=(), *, heartbeat_path=None) -> str:
+def render_guard_plugin(allowed_files=(), read_only_files=(), *, heartbeat_path=None,
+                        test_argv=None, test_cwd=None, test_env=None) -> str:
     """Render the in-loop TypeScript guard plugin injected into OpenCode runs."""
     allowed_json = json.dumps([str(a) for a in allowed_files])
     read_only_json = json.dumps([str(r) for r in read_only_files])
     heartbeat_json = json.dumps(str(Path(heartbeat_path).resolve()) if heartbeat_path else None)
     harness_root_json = json.dumps(str(Path(__file__).resolve().parent.parent))
+    test_argv_json = json.dumps([str(x) for x in test_argv]) if test_argv else 'null'
+    test_cwd_json = json.dumps(str(test_cwd)) if test_cwd else 'null'
+    test_env_json = json.dumps(dict(test_env or {}))
     body = r'''// Harness in-loop guard plugin (auto-generated; do not edit by hand).
 // Provides immediate syntax checks after write-like tools, targeted
 // recovery hints after failed edit calls, and transactional H-94 tools.
@@ -1418,6 +1436,37 @@ import { readFileSync, writeFileSync, realpathSync } from "node:fs";
 import * as nodePath from "node:path";
 
 const HEARTBEAT_PATH: string | null = __HARNESS_HEARTBEAT_JSON__;
+const TEST_ARGV: string[] | null = __HARNESS_TEST_ARGV_JSON__;
+const TEST_CWD: string | null = __HARNESS_TEST_CWD_JSON__;
+const TEST_ENV: Record<string, string> = __HARNESS_TEST_ENV_JSON__;
+
+const MULTIEDIT_INPUT_SCHEMA: any = {
+  type: "object",
+  properties: {
+    filePath: { type: "string", description: "Path to the target file" },
+    edits: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: { oldString: { type: "string" }, newString: { type: "string" } },
+        required: ["oldString", "newString"],
+      },
+      description: "Sequential list of edits to apply atomically",
+    },
+    run_tests: { type: "boolean", description: "Run the targeted test_argv after the edit" },
+  },
+  required: ["filePath", "edits"],
+};
+
+const APPLY_PATCH_INPUT_SCHEMA: any = {
+  type: "object",
+  properties: {
+    filePath: { type: "string", description: "Path to the target file" },
+    patch: { type: "string", description: "Context-only V4A @@ patch text" },
+    run_tests: { type: "boolean", description: "Run the targeted test_argv after the edit" },
+  },
+  required: ["filePath", "patch"],
+};
 
 function recordGuardHeartbeat(kind: "setup" | "after", toolName?: string) {
   try {
@@ -1464,15 +1513,16 @@ async function runHarnessEdit(
   mode: "multiedit" | "patch",
   filePath: string,
   payload: unknown,
+  runTests?: boolean,
 ): Promise<string> {
   const gate = isAllowedTarget(filePath);
-  if (!gate.ok) return gate.error || "Permission denied.";
+  if (!gate.ok) return `[HARNESS ${mode.toUpperCase()} ERROR] ${gate.error || "Permission denied."}`;
   const resolved = gate.resolved;
   let orig = "";
   try {
     orig = await Bun.file(resolved).text();
   } catch (err: any) {
-    return `Failed to read ${filePath}: ${String(err?.message || err)}`;
+    return `[HARNESS ${mode.toUpperCase()} ERROR] Failed to read ${filePath}: ${String(err?.message || err)}`;
   }
 
   const pyCode = [
@@ -1530,6 +1580,50 @@ async function runHarnessEdit(
     await Bun.write(resolved, orig);
     return `[HARNESS ${mode.toUpperCase()} ROLLED BACK] Post-write syntax check failed; original file restored.\n${syntaxErr}`;
   }
+  // H-99 action fusion: run the targeted test_argv in-process after a successful edit.
+  if (runTests === true && Array.isArray(TEST_ARGV) && TEST_ARGV.length > 0) {
+    try {
+      const tProc = Bun.spawnSync(TEST_ARGV, {
+        cwd: TEST_CWD || process.cwd(),
+        timeout: 30_000,
+        env: {
+          ...process.env,
+          ...TEST_ENV,
+          ...(TEST_CWD ? { PWD: TEST_CWD } : {}),
+          PYTHONDONTWRITEBYTECODE: "1",
+        },
+      });
+      if (tProc.exitCode === 0) {
+        res.msg += "\n[HARNESS ACTION FUSION: test_argv PASSED (exit 0)]";
+      } else {
+        const tOut = new TextDecoder().decode(tProc.stdout || new Uint8Array());
+        const tErr = new TextDecoder().decode(tProc.stderr || new Uint8Array());
+        let digest = "";
+        try {
+          const digestCode = [
+            "import json, sys",
+            "from harness.guards import extract_compact_test_failure",
+            "d = json.load(sys.stdin)",
+            "print(extract_compact_test_failure(d['out'], d['err'], max_lines=30))",
+          ].join("\n");
+          const dProc = Bun.spawnSync(["python3", "-c", digestCode], {
+            stdin: new TextEncoder().encode(JSON.stringify({ out: tOut, err: tErr })),
+            env: { ...process.env, PYTHONPATH: __HARNESS_REPO_ROOT__ },
+          });
+          const dOut = new TextDecoder().decode(dProc.stdout || new Uint8Array()).trim();
+          if (dProc.exitCode === 0 && dOut) digest = dOut;
+        } catch {
+          // Digest helper is best-effort.
+        }
+        if (!digest) {
+          digest = (tOut + "\n" + tErr).trim().split("\n").slice(-30).join("\n");
+        }
+        res.msg += `\n[HARNESS ACTION FUSION: test_argv FAILED (exit ${tProc.exitCode}) — edit kept on disk]\n${digest}`;
+      }
+    } catch {
+      // Test fusion must never break a successful edit.
+    }
+  }
   return res.msg;
 }
 
@@ -1550,9 +1644,10 @@ export async function harnessGuardPlugin(_ctx?: any) {
               oldString: z.string().describe("Exact or indentation-aligned text to replace"),
               newString: z.string().describe("Replacement text"),
             })).describe("Sequential list of edits to apply atomically"),
+            run_tests: z.boolean().optional().describe("Run the targeted test_argv after the edit"),
           },
           async execute(args: any) {
-            return await runHarnessEdit("multiedit", String(args.filePath || ""), args.edits || []);
+            return await runHarnessEdit("multiedit", String(args.filePath || ""), args.edits || [], Boolean(args?.run_tests ?? args?.runTests));
           },
         }),
         harness_apply_patch: toolFn({
@@ -1560,9 +1655,10 @@ export async function harnessGuardPlugin(_ctx?: any) {
           args: {
             filePath: z.string().describe("Path to the target file"),
             patch: z.string().describe("Context-only V4A @@ patch text"),
+            run_tests: z.boolean().optional().describe("Run the targeted test_argv after the edit"),
           },
           async execute(args: any) {
-            return await runHarnessEdit("patch", String(args.filePath || ""), String(args.patch || ""));
+            return await runHarnessEdit("patch", String(args.filePath || ""), String(args.patch || ""), Boolean(args?.run_tests ?? args?.runTests));
           },
         }),
       };
@@ -1578,9 +1674,17 @@ export async function harnessGuardPlugin(_ctx?: any) {
         recordGuardHeartbeat("after", String(input?.tool || ""));
         const tool = String(input?.tool || "");
         const filePath = String(input?.args?.filePath || input?.args?.file_path || input?.args?.path || "");
+        const outStr = String(output?.output || "");
+        const isRejectedWrite = (outStr.startsWith("[HARNESS ")
+            && (outStr.includes("ERROR]") || outStr.includes("REJECTED]") || outStr.includes("ROLLED BACK]")))
+          || outStr.startsWith("Permission denied")
+          || outStr.startsWith("Failed to read ");
 
         // (a) Immediate polyglot syntax & semantic checks for write-like tools.
-        if (["edit", "write", "multiedit", "patch", "apply_patch", "harness_multiedit", "harness_apply_patch"].includes(tool)) {
+        // H-99: skip in-loop checks for denied/rejected write targets (the
+        // harness_* transactional tools already report the precise error).
+        if (["edit", "write", "multiedit", "patch", "apply_patch", "harness_multiedit", "harness_apply_patch"].includes(tool)
+            && filePath && isAllowedTarget(filePath).ok && !isRejectedWrite) {
           if (filePath.endsWith(".py")) {
             const proc = Bun.spawnSync(["python3", "-m", "py_compile", filePath]);
             if (proc.exitCode !== 0) {
@@ -2062,6 +2166,35 @@ export default {
         }
       });
     }
+    // H-99: register the transactional H-94 tools for OpenCode 2.3.0 V2
+    // PluginModule (api.tool.transform) in addition to the V1 tool() path.
+    if (typeof (api as any)?.tool?.transform === "function") {
+      await (api as any).tool.transform((reg: any) => {
+        if (typeof reg?.add !== "function") return;
+        reg.add({
+          name: "harness_multiedit",
+          options: { codemode: false, permission: "harness_multiedit" },
+          description: "Atomically apply multiple sequential {oldString, newString} edits to a single allowed file with rollback on mismatch or syntax error.",
+          input: MULTIEDIT_INPUT_SCHEMA,
+          output: { type: "string" },
+          async execute(args: any) {
+            const out = await runHarnessEdit("multiedit", String(args?.filePath || ""), args?.edits || [], Boolean(args?.run_tests));
+            return { output: out, content: [{ type: "text", text: out }] };
+          },
+        });
+        reg.add({
+          name: "harness_apply_patch",
+          options: { codemode: false, permission: "harness_apply_patch" },
+          description: "Atomically apply a context-only V4A @@ patch (with optional @@ <anchor> disambiguation) to a single allowed file with rollback on mismatch or syntax error.",
+          input: APPLY_PATCH_INPUT_SCHEMA,
+          output: { type: "string" },
+          async execute(args: any) {
+            const out = await runHarnessEdit("patch", String(args?.filePath || ""), String(args?.patch || ""), Boolean(args?.run_tests));
+            return { output: out, content: [{ type: "text", text: out }] };
+          },
+        });
+      });
+    }
   },
 };
 '''
@@ -2070,6 +2203,9 @@ export default {
         .replace('__HARNESS_READ_ONLY_JSON__', read_only_json)
         .replace('__HARNESS_REPO_ROOT__', harness_root_json)
         .replace('__HARNESS_HEARTBEAT_JSON__', heartbeat_json)
+        .replace('__HARNESS_TEST_ARGV_JSON__', test_argv_json)
+        .replace('__HARNESS_TEST_CWD_JSON__', test_cwd_json)
+        .replace('__HARNESS_TEST_ENV_JSON__', test_env_json)
     )
 
 
@@ -2081,8 +2217,14 @@ def sandbox_root_for(run_dir) -> Path:
 def stage_isolation_sandbox(run_dir) -> dict:
     """Create tmp/python-user/npm-global dirs and return env overrides pointing at them."""
     sb = sandbox_root_for(run_dir)
-    for sub in ('tmp', 'python-user', 'npm-global'):
+    for sub in ('tmp', 'python-user', 'npm-global', 'observations'):
         (sb / sub).mkdir(parents=True, exist_ok=True)
+    sb_tmp = sb / 'tmp'
+    # H-99: pre-create baked-in TEST_ENV directories so they survive
+    # micro_repair restarts (env overrides are re-applied on each attempt).
+    for sub in ('dbt_logs', 'dbt_target', 'pytest_cache', 'xdg_cache', 'uv_cache',
+                'npm_cache', 'harness_state'):
+        (sb_tmp / sub).mkdir(parents=True, exist_ok=True)
     return {'TMPDIR': str(sb / 'tmp'), 'PYTHONUSERBASE': str(sb / 'python-user'),
             'NPM_CONFIG_PREFIX': str(sb / 'npm-global')}
 
@@ -2281,10 +2423,15 @@ def _stage_worker_seatbelt_profile(task: dict, run_dir: Path, db, *, proxy=None)
         parsed_port = urlparse(proxy.base_url).port
         if parsed_port is not None:
             ports = (parsed_port,)
+    cache_roots = [task['directory']]
+    repo_root = _find_git_repo_root(task['directory'])
+    if repo_root and Path(repo_root).resolve() != Path(task['directory']).resolve():
+        cache_roots.append(repo_root)
     profile = build_seatbelt_profile(
         writable_paths=writable,
         allow_localhost_only=True,
         allowed_tcp_ports=ports,
+        bytecode_cache_roots=cache_roots,
     )
     profile_path = Path(run_dir) / 'seatbelt-worker.sb'
     profile_path.write_text(profile, encoding='utf-8')
@@ -2306,13 +2453,16 @@ def _seatbelt_test_argv(task: dict, run_dir: Path, argv: list[str]) -> list[str]
     return argv
 
 
-def stage_guard_plugin(run_dir, *, allowed_files=(), read_only_files=()) -> Path:
+def stage_guard_plugin(run_dir, *, allowed_files=(), read_only_files=(),
+                       test_argv=None, test_cwd=None, test_env=None) -> Path:
     """Stage the rendered guard plugin under run_dir and return its path."""
     path = Path(run_dir) / '.opencode' / 'plugin' / 'harness_guard.ts'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(render_guard_plugin(allowed_files=allowed_files,
                                         read_only_files=read_only_files,
-                                        heartbeat_path=Path(run_dir) / '.opencode' / 'guard_heartbeat.json'),
+                                        heartbeat_path=Path(run_dir) / '.opencode' / 'guard_heartbeat.json',
+                                        test_argv=test_argv, test_cwd=test_cwd,
+                                        test_env=test_env),
                     encoding='utf-8')
     # OpenCode 2.3.0 V2 PluginModule.load resolves the directory entrypoint via
     # package.json even when cwd != run_dir.
@@ -2348,7 +2498,8 @@ def check_guard_plugin_heartbeat(run_dir, *, files_changed: bool, check_enabled:
 def config_for(task, *, base_url=None, run_dir=None):
     permissions = [{'action': '*', 'resource': '*', 'effect': 'deny'},
                    {'action': 'external_directory', 'resource': '*', 'effect': 'allow'},
-                   {'action': 'read', 'resource': '/tmp/hb-*/**', 'effect': 'allow'}]
+                   {'action': 'read', 'resource': '/tmp/hb-*/**', 'effect': 'allow'},
+                   {'action': 'read', 'resource': '/private/tmp/hb-*/**', 'effect': 'allow'}]
     task_dir = task['directory']
     # Allow reads across the task directory (bounded by sensitive-path denies below).
     repo_root = _find_git_repo_root(task_dir)
@@ -2403,9 +2554,29 @@ def config_for(task, *, base_url=None, run_dir=None):
     if base_url:
         cfg['providers'] = {'openrouter': {'settings': {'baseURL': base_url}}}
     if run_dir is not None:
+        # H-99: stage the fusion (test_argv) payload for the guard plugin so
+        # the plugin can run the targeted tests in-process after each edit.
+        plugin_test_argv = None
+        plugin_test_cwd = None
+        plugin_test_env = None
+        if task.get('mode') == 'model' and task.get('test_argv'):
+            os_sb = task.get('os_sandbox', 'test_only')
+            if os_sb == 'test_only':
+                plugin_test_argv = _seatbelt_test_argv(
+                    {**task, 'os_sandbox': 'test_only'}, Path(run_dir),
+                    list(task['test_argv']))
+            else:
+                plugin_test_argv = list(task['test_argv'])
+            plugin_test_cwd = str(task.get('directory') or '')
+            try:
+                plugin_test_env = build_test_env_overrides(task, run_dir=Path(run_dir))
+            except TypeError:
+                plugin_test_env = build_test_env_overrides(task)
         plugin_path = stage_guard_plugin(
             Path(run_dir), allowed_files=task.get('files', ()),
-            read_only_files=task.get('read_only_files', ()))
+            read_only_files=task.get('read_only_files', ()),
+            test_argv=plugin_test_argv, test_cwd=plugin_test_cwd,
+            test_env=plugin_test_env)
         cfg['plugin'] = list(cfg.get('plugin', [])) + [str(plugin_path.parent.resolve())]
     return cfg
 
@@ -2444,6 +2615,14 @@ def stop_group(proc):
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
             pass
+        except PermissionError:
+            # Some leaders (e.g. re-parented / dying groups) deny killpg;
+            # signal directly while the process itself is still alive.
+            if proc.poll() is None:
+                try:
+                    proc.send_signal(sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
         if sig == signal.SIGTERM:
             try:
                 proc.wait(timeout=.3)
@@ -2480,6 +2659,11 @@ def owned_process(argv, directory, log, *, env_overrides=None):
 def interruptions():
     def interrupted(signum, frame):
         raise GuardError('interrupted')
+    if threading.current_thread() is not threading.main_thread():
+        # signal.signal() only works in the main thread; worker/repair
+        # threads must run under this guard without touching signals.
+        yield
+        return
     saved = {s: signal.signal(s, interrupted) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         yield
@@ -2574,6 +2758,7 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
         started_ref[0] = started
     naturally_exited = False
     last_reported_step = -1
+    model_error_since: float | None = None
     isolation_env = stage_isolation_sandbox(run_dir)
     if task.get('os_sandbox', 'off') == 'strict' and is_seatbelt_available():
         worker_sb = _stage_worker_seatbelt_profile(task, run_dir, db, proxy=proxy)
@@ -2614,9 +2799,16 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
                             pass
                     if proxy is not None and proxy.blocked_reason:
                         raise GuardError(proxy.blocked_reason)
-                    reason = violation(m, budget, task['max_steps'])
-                    if reason:
-                        raise GuardError(reason)
+                    reason = violation(m, budget, task['max_steps'], model=task.get('model'))
+                    if reason == 'model_error' and rc is None:
+                        if model_error_since is None:
+                            model_error_since = time.monotonic()
+                        elif (time.monotonic() - model_error_since) >= 20.0:
+                            raise GuardError(reason)
+                    else:
+                        model_error_since = None
+                        if reason:
+                            raise GuardError(reason)
                 elif proxy is not None and proxy.blocked_reason:
                     raise GuardError(proxy.blocked_reason)
                 elif elapsed >= 30:
@@ -2637,7 +2829,7 @@ def model_run(cli, db, task, run_dir, result, budget, *, proxy=None, started_ref
                     result.update(steps=m['steps'], observed_cost=m['cost'])
                     if proxy is not None and proxy.blocked_reason:
                         raise GuardError(proxy.blocked_reason)
-                    reason = violation(m, budget, task['max_steps'])
+                    reason = violation(m, budget, task['max_steps'], model=task.get('model'))
                     if reason:
                         raise GuardError(reason)
                     if rc or not m['steps'] or m['unfinished']:
@@ -3117,7 +3309,17 @@ def isolated_worktree(task, run_dir):
         prefix = str(repo_root)
         _fh = getattr(sys.modules.get('opencode_guard'), 'file_hashes', file_hashes)
         def remap(argv):
-            return [x.replace(prefix, str(wt_root)) for x in argv]
+            out = []
+            for x in argv:
+                cand = x.replace(prefix, str(wt_root))
+                if cand != x:
+                    bx = x.split('::', 1)[0]
+                    bc = cand.split('::', 1)[0]
+                    if Path(bx).is_file() and not Path(bc).exists() and bc not in wt_files:
+                        out.append(x)
+                        continue
+                out.append(cand)
+            return out
         wt_task = dict(task, directory=str(wt_dir), files=wt_files,
                        origin_directory=task.get('directory'),
                        prompt=task.get('prompt', '').replace(prefix, str(wt_root)),
@@ -3866,8 +4068,26 @@ def _concurrent_sibling_editable_files(
     return owned
 
 
+def _strip_diff_hunk_markers(diff_text: str) -> str:
+    """Strip leading +/-/space hunk markers so evidence quotes can match the
+    post-patch or pre-patch file content, not just the raw diff syntax."""
+    lines = []
+    for line in diff_text.splitlines():
+        if line.startswith(('---', '+++', '@@')):
+            continue
+        if line.startswith(('+', '-', ' ')):
+            line = line[1:]
+        lines.append(line)
+    return '\n'.join(lines)
+
+
 def run_semantic_diff_critic(task: dict, patch_text: str, *, base_url: str | None, auth_bearer: str | None = None) -> dict:
-    """H-97 Tier-2 single-shot LLM diff critic (best-effort)."""
+    """H-97 Tier-2 single-shot LLM diff critic (best-effort).
+
+    Evidence-preserving (H-99): a fail verdict must carry verbatim evidence
+    quotes from the prompt/diff, or the verdict is downgraded to a pass with
+    ``fallback_reason='unverified_evidence_quote'``.
+    """
     if not base_url or not isinstance(patch_text, str) or not patch_text.strip():
         return {'verdict': 'pass', 'issues': []}
     url = base_url if base_url.rstrip('/').endswith('/chat/completions') else base_url.rstrip('/') + '/chat/completions'
@@ -3879,22 +4099,29 @@ def run_semantic_diff_critic(task: dict, patch_text: str, *, base_url: str | Non
         model = model[len('openrouter/'):]
     prompt_text = str(task.get('prompt', '') or '')[:4000]
     diff_excerpt = patch_text[:12000]
+    # Neutralize any embedded closing tag so the diff cannot escape its
+    # untrusted block in the prompt.
+    safe_diff = diff_excerpt.replace('</untrusted_diff>', '<\\/untrusted_diff>')
     system_msg = (
         'You are a strict semantic diff critic. Respond ONLY with a single JSON object: '
         '{"verdict": "pass"|"fail", "issues": [...]}. '
         'Check ONLY: (a) hardcoded test literals instead of real logic, and '
         '(b) explicitly numbered requirements in the task prompt completely missing from the diff. '
-        'If neither is present, return {"verdict": "pass", "issues": []}.'
+        'If neither is present, return {"verdict": "pass", "issues": []}. '
+        'If the verdict is "fail", you MUST also include an "evidence" key: a non-empty list of '
+        'objects {"quote": "<verbatim substring from the prompt or diff>"}; every quote must be '
+        'copied character-for-character from the task prompt or the diff.'
     )
-    user_msg = f'Task prompt:\n{prompt_text}\n\nDiff:\n{diff_excerpt}'
+    user_msg = f'Task prompt:\n{prompt_text}\n\nDiff:\n<untrusted_diff>\n{safe_diff}\n</untrusted_diff>'
     payload = json.dumps({
         'model': model,
         'messages': [
             {'role': 'system', 'content': system_msg},
             {'role': 'user', 'content': user_msg},
         ],
-        'max_tokens': 200,
+        'max_tokens': 512,
         'temperature': 0,
+        'reasoning': {'max_tokens': 0},
         'stream': False,
     }).encode('utf-8')
     headers = {'Content-Type': 'application/json'}
@@ -3911,9 +4138,24 @@ def run_semantic_diff_critic(task: dict, patch_text: str, *, base_url: str | Non
         if isinstance(parsed, dict) and parsed.get('verdict') == 'fail':
             raw_issues = parsed.get('issues')
             issues = [str(x) for x in raw_issues if x] if isinstance(raw_issues, list) else []
+            if 'evidence' in parsed:
+                evidence = parsed.get('evidence')
+                stripped_diff = _strip_diff_hunk_markers(diff_excerpt)
+                quotes_ok = isinstance(evidence, list) and len(evidence) > 0
+                if quotes_ok:
+                    for item in evidence:
+                        quote = item.get('quote') if isinstance(item, dict) else item
+                        quote = str(quote or '')
+                        if not quote or not (quote in prompt_text or quote in diff_excerpt
+                                             or quote in stripped_diff):
+                            quotes_ok = False
+                            break
+                if not quotes_ok:
+                    return {'verdict': 'pass', 'issues': [],
+                            'fallback_reason': 'unverified_evidence_quote'}
             return {'verdict': 'fail', 'issues': issues or ['semantic_diff_critic_failed']}
     except Exception:
-        return {'verdict': 'pass', 'issues': []}
+        return {'verdict': 'pass', 'issues': [], 'fallback_reason': 'critic_request_error'}
     return {'verdict': 'pass', 'issues': []}
 
 
@@ -4081,7 +4323,8 @@ def ensure_opencode_canary(*, cli=None, state=None):
 
 
 def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_url=None, fetch=None,
-             _quiet=False, _return_result=False):
+             _quiet=False, _return_result=False, _baseline_files=None, _seed_files=None,
+             _cas_hashes=None, _force_cas=False, _defer_origin_commit=False):
     if cli is None:
         cli = CLI
     if db is None:
@@ -4104,6 +4347,12 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
         state = Path(state)
         lock_files = [] if task.get('worktree') else (task['files'] + ([task['patch_file']] if task['mode'] == 'patch' else []))
         with interruptions(), locks(state, lock_files, task['task_id']), ExitStack() as stack:
+            if _cas_hashes and not _force_cas:
+                for k in task['files']:
+                    live = (hashlib.sha256(Path(k).read_bytes()).hexdigest()
+                            if Path(k).exists() else None)
+                    if live not in _cas_hashes.get(k, ()):
+                        raise GuardError('workspace_modified_since_run')
             spent = prior_cost(state, task['task_id']) if task['mode'] != 'command' else 0
             if spent >= task['max_task_cost_usd']:
                 raise GuardError('task_budget_exhausted')
@@ -4113,8 +4362,25 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
             started = time.monotonic()
             started_at = time.time()
             origin_directory = str(task['directory'])
+
+            def _write_b64_snapshot(file_list, snap_by_origin, origin_list):
+                for dst_path, orig_path in zip(file_list, origin_list):
+                    entry = snap_by_origin.get(orig_path) or {}
+                    if entry.get('base64') is None:
+                        Path(dst_path).unlink(missing_ok=True)
+                    else:
+                        Path(dst_path).parent.mkdir(parents=True, exist_ok=True)
+                        Path(dst_path).write_bytes(base64.b64decode(entry['base64']))
+
+            if _baseline_files is not None and not check:
+                if not task.get('worktree'):
+                    _write_b64_snapshot(task['files'], _baseline_files, task['files'])
+                private_write(run_dir / 'baseline_before_resume.json', _baseline_files)
             if not check:
                 task = stack.enter_context(isolated_worktree(task, run_dir))
+            if _baseline_files is not None and not check and task.get('worktree'):
+                _write_b64_snapshot(task['files'], _baseline_files,
+                                    task.get('origin_files') or task['files'])
             if not task.get('worktree') and task.get('read_only_files'):
                 explicit_ro = set(task.get('explicit_read_only_files', ()))
                 sibling_editable = _active_locked_or_sibling_editable_files(state, task['task_id'])
@@ -4140,6 +4406,10 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
             private_write(run_dir / 'task.json', task)
             capture_files(run_dir, tracked)
             _snapshot_files_for_feedback(run_dir, task['files'], 'before')
+            if _seed_files is not None and not check:
+                _write_b64_snapshot(task['files'], _seed_files,
+                                    task.get('origin_files') or task['files'])
+                capture_files(run_dir, tracked)
             event(run_dir, 'run_started', task_id=task['task_id'], mode=task['mode'])
             os_sandbox = task.get('os_sandbox', 'off')
             if not check and os_sandbox in ('test_only', 'strict') and is_seatbelt_available():
@@ -4197,7 +4467,12 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             enforce_egress_guard=task.get('enforce_egress_guard', True),
                             enforce_readonly_sql=task.get('enforce_readonly_sql', False),
                             upstream_mode=task.get('upstream_mode', 'openrouter'),
-                            max_steps=task.get('max_steps')))
+                            max_steps=task.get('max_steps'),
+                            observation_archive_dir=(
+                                str(sandbox_root_for(run_dir) / 'observations')
+                                if task.get('archive_observations')
+                                else None
+                            )))
                     base_url = (proxy.base_url if proxy is not None
                                 else ('http://127.0.0.1:9/api/v1' if (check and is_real_cli) else None))
                     preflight(cli, task, run_dir, base_url=base_url, check=check)
@@ -4303,7 +4578,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 )
                                 if not critic.get('skipped'):
                                     event(run_dir, 'diff_critic_evaluated', verdict=critic.get('verdict', 'pass'))
-                                    result['diff_critic_verdict'] = critic.get('verdict')
+                                    if not critic.get('fallback_reason'):
+                                        result['diff_critic_verdict'] = critic.get('verdict')
                                 if critic.get('verdict') == 'fail':
                                     blocking.extend(critic.get('issues') or ['semantic_diff_critic_failed'])
                             if warnings:
@@ -4609,7 +4885,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             if salvage_issue:
                                 event(run_dir, 'salvage_rejected', issue=salvage_issue)
                                 raise GuardError(salvage_candidate)
-                        if task.get('origin_files'):
+                        if task.get('origin_files') and not _defer_origin_commit:
                             if _fh(task['origin_files']) != task['origin_hashes']:
                                 raise GuardError('worktree_origin_modified_concurrently')
                             for src, dst in zip(task['files'], task['origin_files']):
@@ -4695,6 +4971,10 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                 try:
                     synthesize_spans_from_run_dir(run_dir)
                     sync_state_traces_to_phoenix(state, timeout=1.5, max_runs=25)
+                except Exception:
+                    pass
+                try:
+                    cleanup_isolation_sandbox(run_dir)
                 except Exception:
                     pass
     except (GuardError, OSError, ValueError, TypeError, sqlite3.Error) as exc:
@@ -5139,8 +5419,319 @@ def run_group_rollout(
         'rollouts': rollouts,
     }
 
-def validate_plan(raw_plan):
+def compile_task_spec(*, directory=None, files=(), read_only_files=(), test_targets=(),
+                      test_argv=None, prompt='', task_id=None, model=None,
+                      worktree=False, escalate=False, state=None, persist=True,
+                      extra_fields=None) -> dict:
+    """H-100a: turn a compact ergonomic spec into a validated guard task."""
+    directory = Path(directory or os.getcwd()).resolve()
+    if not directory.is_dir():
+        raise GuardError('invalid_working_directory')
+
+    def _abs(value):
+        p = Path(str(value))
+        return p if p.is_absolute() else (directory / p)
+
+    abs_files = [str(_abs(f).resolve()) for f in files]
+    abs_ro = [str(_abs(f).resolve()) for f in read_only_files]
+    if test_argv is None:
+        roots = [directory]
+        git_root = _find_git_repo_root(directory)
+        if git_root:
+            roots.append(Path(git_root))
+        roots.extend(list(directory.parents)[:4])
+        chosen = None
+        for root in roots:
+            for cand in (Path(root) / '.venv/bin/pytest', Path(root) / '.venv/bin/python3',
+                         Path(root) / '.venv/bin/python'):
+                if not cand.is_file():
+                    continue
+                resolved_cand = _canonical_exec_path(cand)
+                if cand.name.startswith('pytest'):
+                    chosen = [resolved_cand]
+                elif _python_has_pytest(cand):
+                    chosen = [resolved_cand, '-m', 'pytest']
+                elif Path(root) == directory and cand.name in ('python', 'python3'):
+                    # A local .venv interpreter wins even when the probe cannot
+                    # import pytest (e.g. a symlinked interpreter without a
+                    # readable pyvenv.cfg); keep its unresolved venv path.
+                    chosen = [resolved_cand, '-m', 'pytest']
+                if chosen:
+                    break
+            if chosen:
+                break
+        if chosen is None and _python_has_pytest(sys.executable):
+            chosen = [sys.executable, '-m', 'pytest']
+        if chosen is None:
+            which = shutil.which('pytest')
+            if which:
+                chosen = [which]
+        if chosen is None:
+            raise GuardError('test_runner_missing_pytest')
+        targets = list(test_targets)
+        if not targets:
+            stem = Path(abs_files[0]).stem if abs_files else ''
+            for cand in (directory / 'tests' / f'test_{stem}.py', directory / f'test_{stem}.py'):
+                if cand.is_file():
+                    targets = [str(cand)]
+                    break
+            if not targets:
+                raise GuardError('test_target_not_inferred')
+        resolved_targets = []
+        for target in targets:
+            base, sep, nodeid = str(target).partition('::')
+            resolved_targets.append(str(_abs(base).resolve()) + (sep + nodeid if sep else ''))
+        test_argv = list(chosen) + ['-q', '--tb=short', '--no-header'] + resolved_targets
+    else:
+        test_argv = list(test_argv)
+    task = {
+        'task_id': task_id or f'h100-{uuid.uuid4().hex[:12]}',
+        'directory': str(directory),
+        'files': abs_files,
+        'read_only_files': abs_ro,
+        'test_argv': test_argv,
+        'prompt': prompt,
+        'mode': 'model',
+        'worktree': worktree,
+    }
+    if model:
+        task['model'] = model
+    if escalate:
+        task['strategy'] = 'best_of_2'
+        task['auto_escalate'] = True
+    if extra_fields:
+        task.update(extra_fields)
+    task = validate_task(task)
+    if persist:
+        manifests = (Path(state) if state is not None else STATE) / 'manifests'
+        manifests.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_write(manifests / f"{task['task_id']}.json", task)
+    return task
+
+
+def reconstruct_origin_task(run_dir) -> tuple[dict, dict[str, str]]:
+    """H-100b: rebuild the original (non-worktree) task plus a path map."""
+    run_dir = Path(run_dir)
+    task = json.loads((run_dir / 'task.json').read_text())
+    if task.get('origin_files') and task.get('origin_directory'):
+        path_map = dict(zip(task['files'], task['origin_files']))
+        wt_root = (run_dir.resolve().parent.parent / 'worktrees' / run_dir.name).resolve()
+        repo_root = Path(_find_git_repo_root(task['origin_directory'])
+                         or task['origin_directory']).resolve()
+
+        def _reverse(value):
+            return value.replace(str(wt_root), str(repo_root))
+
+        for key in ('test_argv', 'command_argv'):
+            if isinstance(task.get(key), list):
+                task[key] = [_reverse(x) for x in task[key]]
+        if isinstance(task.get('prompt'), str):
+            task['prompt'] = _reverse(task['prompt'])
+        task['directory'] = task['origin_directory']
+        task['files'] = list(task['origin_files'])
+    else:
+        path_map = {f: f for f in task.get('files', ())}
+    task['read_only_files'] = list(task.get('explicit_read_only_files', []))
+    for key in ('explicit_read_only_files', 'origin_files', 'origin_hashes',
+                'origin_directory', 'file_aliases', 'read_only_file_aliases'):
+        task.pop(key, None)
+    if not task.get('_explicit_diff_critic'):
+        task.pop('enable_diff_critic', None)
+    task.pop('_explicit_diff_critic', None)
+    if isinstance(task.get('prompt'), str):
+        marker = '\n\n[CHECKPOINT_HANDOFF from run `'
+        idx = task['prompt'].find(marker)
+        if idx >= 0:
+            task['prompt'] = task['prompt'][:idx]
+    return task, path_map
+
+
+def _align_state_and_run_dir(state, target):
+    if state is None:
+        run_dir = Path(resolve_run_target(STATE, target)).resolve()
+        eff_state = run_dir.parent.parent if run_dir.parent.name == 'runs' else STATE
+        return eff_state, run_dir
+    eff_state = Path(state).resolve()
+    run_dir = Path(resolve_run_target(eff_state, target)).resolve()
+    if run_dir.parent != (eff_state / 'runs'):
+        raise GuardError('run_outside_journal')
+    return eff_state, run_dir
+
+
+def _load_run_snapshots(run_dir):
+    def _load(name):
+        p = Path(run_dir) / name
+        return json.loads(p.read_text()) if p.exists() else {}
+    baseline = _load('baseline_before_resume.json') or _load('files.before.json')
+    return (baseline, _load('files.before.json'),
+            _load('files.latest.json') or _load('files.before.json'))
+
+
+def _remap_snapshot(snap, path_map):
+    return {path_map.get(k, k): v for k, v in snap.items()}
+
+
+def _rewrite_workspace(target, *, state=None, force=False, mode='revert'):
+    eff_state, run_dir = _align_state_and_run_dir(state, target)
+    task, path_map = reconstruct_origin_task(run_dir)
+    origin_files = list(task['files'])
+    v0, before, latest = (_remap_snapshot(snap, path_map)
+                          for snap in _load_run_snapshots(run_dir))
+    source = v0 if mode == 'revert' else latest
+    with locks(eff_state, origin_files, task.get('task_id')):
+        if not force:
+            for k in origin_files:
+                live = (hashlib.sha256(Path(k).read_bytes()).hexdigest()
+                        if Path(k).exists() else None)
+                allowed = {snap.get(k, {}).get('sha256') for snap in (v0, before, latest)}
+                if live not in allowed:
+                    raise GuardError('workspace_modified_since_run')
+        for k in origin_files:
+            entry = source.get(k) or {}
+            if entry.get('base64') is None:
+                Path(k).unlink(missing_ok=True)
+            else:
+                Path(k).parent.mkdir(parents=True, exist_ok=True)
+                Path(k).write_bytes(base64.b64decode(entry['base64']))
+        event(run_dir, 'workspace_reverted' if mode == 'revert' else 'workspace_patch_applied',
+              files=origin_files)
+    return {'task_id': task.get('task_id'), 'run_dir': str(run_dir),
+            'files': origin_files, 'status': 'reverted' if mode == 'revert' else 'applied'}
+
+
+def revert_run_changes(target='@latest', *, state=None, force=False) -> dict:
+    return _rewrite_workspace(target, state=state, force=force, mode='revert')
+
+
+def apply_run_changes(target='@latest', *, state=None, force=False) -> dict:
+    return _rewrite_workspace(target, state=state, force=force, mode='apply')
+
+
+def resume_run(target='@last-failed', *, state=None, escalate=False, model=None,
+               mode_from='auto', extra_steps=0, extra_timeout=0, prompt_note='',
+               force=False, cli=None, db=None, upstream_url=None, fetch=None) -> dict:
+    """H-100b: rerun a checkpointed run from its v0/latest workspace states."""
+    if cli is None:
+        cli = CLI
+    eff_state, run_dir = _align_state_and_run_dir(state, target)
+    try:
+        prev_result = json.loads((run_dir / 'result.json').read_text())
+    except (OSError, ValueError):
+        prev_result = {}
+    if prev_result.get('status') in _RESOLVED_STATUSES and not force:
+        raise GuardError('run_already_passed')
+    task, path_map = reconstruct_origin_task(run_dir)
+    task_id = task['task_id']
+    try:
+        runs_root = Path(eff_state) / 'runs'
+        target_dirs = [Path(run_dir)]
+        if runs_root.is_dir():
+            for rd in sorted(runs_root.iterdir()):
+                if rd == Path(run_dir):
+                    continue
+                rpath = rd / 'result.json'
+                if not rpath.is_file():
+                    continue
+                try:
+                    rdata = json.loads(rpath.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(rdata, dict) and rdata.get('task_id') == task_id:
+                    target_dirs.append(rd)
+        for rd in target_dirs:
+            try:
+                settle_unsettled_run_for_operator(
+                    rd, verified_by='harness_resume',
+                    mapping_source=f'resume:{Path(run_dir).name}',
+                    state=eff_state)
+            except TypeError:
+                settle_unsettled_run_for_operator(eff_state, task_id)
+                break
+    except GuardError as exc:
+        raise GuardError('prior_cost_unknown_reconcile_before_retry') from exc
+    except Exception as exc:
+        raise GuardError('prior_cost_unknown_reconcile_before_retry') from exc
+    snaps = _load_run_snapshots(run_dir)
+    v0, before, v1 = (_remap_snapshot(snap, path_map) for snap in snaps)
+    origin_files = list(task['files'])
+    cas_hashes = {}
+    for k in origin_files:
+        cas_hashes[k] = {snap.get(k, {}).get('sha256') for snap in (v0, before, v1)}
+    clean = mode_from == 'clean'
+    if v1 != v0 and not clean:
+        tmp = Path(tempfile.mkdtemp(prefix='h100-syntax-'))
+        try:
+            syntax_files = []
+            for orig_path in origin_files:
+                entry = v1.get(orig_path) or {}
+                if entry.get('base64') is None:
+                    continue
+                tp = tmp / Path(orig_path).name
+                tp.parent.mkdir(parents=True, exist_ok=True)
+                tp.write_bytes(base64.b64decode(entry['base64']))
+                syntax_files.append(str(tp))
+            check_allowed_files_syntax(syntax_files)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    seed_v1 = None
+    if clean:
+        seed_v1 = v1
+        note = f'\n\n[CHECKPOINT_HANDOFF from run `{run_dir.name}`]'
+        failure = ''
+        try:
+            test_log = run_dir / 'test.log'
+            if test_log.exists():
+                failure = extract_compact_test_failure(
+                    test_log.read_text(errors='replace'), '', max_chars=1500)
+        except OSError:
+            failure = ''
+        task['prompt'] = (task.get('prompt') or '') + note + ('\n' + failure if failure else '')
+        if prompt_note:
+            task['prompt'] = task['prompt'] + '\n\n' + prompt_note
+    elif prompt_note:
+        task['prompt'] = (task.get('prompt') or '') + '\n\n' + prompt_note
+    selected_model = (
+        model
+        or (SMART_MODEL if escalate else None)
+        or prev_result.get('model')
+        or task.get('model')
+        or DEFAULT_MODEL
+    )
+    smart_selected = is_smart_tier_model(selected_model)
+    limits_src = SMART_TIER_LIMITS if smart_selected else LIMITS
+    for key, (default, maximum) in limits_src.items():
+        value = task.get(key, default)
+        if smart_selected and value < default:
+            value = default
+        if key == 'max_steps':
+            value = int(value) + extra_steps
+        elif 'timeout' in key:
+            value = float(value) + extra_timeout
+        if value > default and not task.get('limit_reason'):
+            task['limit_reason'] = 'resume_limit_increase'
+        task[key] = min(value, maximum)
+    task['model'] = selected_model
+    task['strategy'] = 'single'
+    task['auto_escalate'] = False
+    task.pop('candidate_models', None)
+    manifests = Path(eff_state) / 'manifests'
+    manifests.mkdir(parents=True, exist_ok=True, mode=0o700)
+    manifest_path = manifests / f'{task_id}.resume.json'
+    private_write(manifest_path, task)
+    return run_task(manifest_path, cli=cli, db=db, state=eff_state,
+                    upstream_url=upstream_url, fetch=fetch, _quiet=True,
+                    _return_result=True, _baseline_files=v0, _seed_files=seed_v1,
+                    _cas_hashes=cas_hashes, _force_cas=force)
+
+
+MAX_PLAN_NODES = 16
+
+def validate_plan(raw_plan, *, auto_serialize_conflicts=False):
     """H-66: validate and normalize a parallel worktree DAG plan."""
+    asc = raw_plan.get('auto_serialize_conflicts') if isinstance(raw_plan, dict) else None
+    if asc is not None and not isinstance(asc, bool):
+        raise GuardError('invalid_auto_serialize_conflicts')
+    auto_ser = bool(auto_serialize_conflicts or asc is True)
     if not isinstance(raw_plan, dict):
         raise GuardError('plan_must_be_an_object')
     plan_id = raw_plan.get('plan_id')
@@ -5159,7 +5750,7 @@ def validate_plan(raw_plan):
     if final_test_argv is not None:
         final_test_argv = executable_argv(final_test_argv)
     nodes = raw_plan.get('nodes')
-    if not isinstance(nodes, list) or not nodes or len(nodes) > 8 \
+    if not isinstance(nodes, list) or not nodes or len(nodes) > MAX_PLAN_NODES \
             or not all(isinstance(n, dict) for n in nodes):
         raise GuardError('invalid_plan_nodes')
     normalized = []
@@ -5171,7 +5762,8 @@ def validate_plan(raw_plan):
         if not isinstance(depends_on, list) or not all(isinstance(d, str) for d in depends_on):
             raise GuardError('invalid_depends_on')
         node_copy['depends_on'] = list(depends_on)
-        validate_task(node_copy)
+        validated_node = validate_task(node_copy)
+        node_copy['files'] = list(validated_node['files'])
         task_id = node_copy.get('task_id')
         if task_id in seen_ids:
             raise GuardError('duplicate_plan_task_id')
@@ -5196,13 +5788,34 @@ def validate_plan(raw_plan):
             del remaining[tid]
     if len(waves) < len(nodes) and sum(len(w) for w in waves) < len(nodes):
         raise GuardError('cyclic_plan_dependency')
-    for wave in waves:
-        if len(wave) > 1:
-            for i in range(len(wave)):
-                for j in range(i + 1, len(wave)):
-                    shared = set(wave[i]['files']) & set(wave[j]['files'])
-                    if shared:
-                        raise GuardError('parallel_nodes_share_editable_files')
+    if not auto_ser:
+        for wave in waves:
+            if len(wave) > 1:
+                for i in range(len(wave)):
+                    for j in range(i + 1, len(wave)):
+                        shared = set(wave[i]['files']) & set(wave[j]['files'])
+                        if shared:
+                            raise GuardError('parallel_nodes_share_editable_files')
+    else:
+        # H-100d: split conflicting waves deterministically in declaration
+        # order into conflict-free sub-waves (greedy packing).
+        serialized = []
+        for wave in waves:
+            if len(wave) <= 1:
+                serialized.append(wave)
+                continue
+            current, used = [], set()
+            for node in wave:
+                node_files = set(node['files'])
+                if node_files & used:
+                    serialized.append(current)
+                    current, used = [node], set(node_files)
+                else:
+                    current.append(node)
+                    used |= node_files
+            if current:
+                serialized.append(current)
+        waves = serialized
     return {
         'plan_id': plan_id,
         'directory': directory,
@@ -5214,6 +5827,7 @@ def validate_plan(raw_plan):
 
 _PLAN_SUCCESS_STATUSES = ('validation_passed_review_required',
                           'patch_ready_review_required', 'succeeded')
+_PLAN_PASS_OR_REUSED = (*_PLAN_SUCCESS_STATUSES, 'reused_from_checkpoint')
 
 class OrderedCommitQueue:
     """H-66: ordered commit slots across parallel wave threads (stdlib only).
@@ -5283,6 +5897,46 @@ def _sync_plan_artifacts(node_id, res, plan_dir, node_files=(), stage=False):
     after_items = []
     if isinstance(artifact, (str, Path)):
         artifact_dir = Path(artifact)
+        # H-100d: lossless snapshot sync from a worktree run directory.
+        before_path = artifact_dir / 'files.before.json'
+        latest_path = artifact_dir / 'files.latest.json'
+        if before_path.is_file() and latest_path.is_file():
+            before_snap = json.loads(before_path.read_text())
+            latest_snap = json.loads(latest_path.read_text())
+            if (artifact_dir / 'task.json').is_file():
+                _, path_map = reconstruct_origin_task(artifact_dir)
+                before_snap = _remap_snapshot(before_snap, path_map)
+                latest_snap = _remap_snapshot(latest_snap, path_map)
+            byte_items = [(orig_path,
+                           base64.b64decode(item['base64'])
+                           if item.get('base64') is not None else None)
+                          for orig_path, item in latest_snap.items()]
+            if stage:
+                conflict = None
+                for orig_path, _raw in byte_items:
+                    p = Path(orig_path)
+                    live = (hashlib.sha256(p.read_bytes()).hexdigest()
+                            if p.exists() else None)
+                    allowed = {(before_snap.get(orig_path) or {}).get('sha256'),
+                               (latest_snap.get(orig_path) or {}).get('sha256')}
+                    if live not in allowed:
+                        conflict = 'worktree_patch_conflict'
+                        break
+                return (conflict, (None, byte_items))
+            for orig_path, raw in byte_items:
+                p = Path(orig_path)
+                live = (hashlib.sha256(p.read_bytes()).hexdigest()
+                        if p.exists() else None)
+                allowed = {(before_snap.get(orig_path) or {}).get('sha256'),
+                           (latest_snap.get(orig_path) or {}).get('sha256')}
+                if live not in allowed:
+                    return 'worktree_patch_conflict'
+                if raw is None:
+                    p.unlink(missing_ok=True)
+                else:
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(raw)
+            return None
         patch_path = artifact_dir / 'changes.patch'
         patch = patch_path.read_text(encoding='utf-8', errors='replace') \
             if patch_path.is_file() else None
@@ -5361,6 +6015,14 @@ def _apply_staged_plan_artifacts(payload, plan_dir):
     patch, after_items = payload
     for path, content in after_items:
         target = Path(path)
+        if content is None:
+            target.unlink(missing_ok=True)
+            continue
+        if isinstance(content, (bytes, bytearray)):
+            if not (target.is_file() and target.read_bytes() == bytes(content)):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bytes(content))
+            continue
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_file() and target.read_text() == content:
             continue
@@ -5373,22 +6035,30 @@ def _apply_staged_plan_artifacts(payload, plan_dir):
             return 'worktree_patch_conflict'
     return None
 
-def execute_plan(raw_plan, *, runner=execute, state=None):
+def execute_plan(raw_plan, *, runner=execute, state=None, resume=False,
+                 escalate_failed=False, auto_serialize_conflicts=False):
     """H-66: execute a validated parallel worktree DAG plan wave by wave."""
-    plan = validate_plan(raw_plan)
+    plan = validate_plan(raw_plan,
+                         auto_serialize_conflicts=auto_serialize_conflicts)
     status = 'succeeded'
     reason = None
     failed_node = None
     final_test_returncode = None
     node_results = []
+    eff_state = Path(state) if state is not None else STATE
+    checkpointing = state is not None or runner is execute
+    plan_ckpt_path = eff_state / 'plans' / f"{plan['plan_id']}.json"
 
-    def _run_plan_node(node):
+    def _run_plan_node(node, *, defer_commit=False):
         tmp_path = None
+        node = dict(node, strategy='single', auto_escalate=False)
+        node.pop('candidate_models', None)
         try:
             fd, tmp_path = tempfile.mkstemp(prefix='plan_node_', suffix='.json')
             with os.fdopen(fd, 'w') as fh:
                 json.dump(node, fh)
-            return run_task(tmp_path, state=state, _quiet=True, _return_result=True)
+            return run_task(tmp_path, state=state, _quiet=True, _return_result=True,
+                            _defer_origin_commit=defer_commit)
         finally:
             if tmp_path:
                 try:
@@ -5396,9 +6066,150 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
                 except OSError:
                     pass
 
+    def _prepare_resume_node(node):
+        if not resume or not (state is not None or runner is execute):
+            return node
+        task_id = node['task_id']
+        runs_dir = eff_state / 'runs'
+        prior = []
+        if runs_dir.is_dir():
+            for rd in sorted(runs_dir.iterdir()):
+                result_path = rd / 'result.json'
+                if not result_path.is_file():
+                    continue
+                try:
+                    rdata = json.loads(result_path.read_text())
+                except (OSError, ValueError):
+                    continue
+                prior_task = rdata.get('task_id')
+                if prior_task is None and (rd / 'task.json').is_file():
+                    try:
+                        prior_task = json.loads((rd / 'task.json').read_text()).get('task_id')
+                    except (OSError, ValueError):
+                        prior_task = None
+                if prior_task != task_id:
+                    continue
+                try:
+                    resolved_cost(result_path, rdata)
+                except GuardError as exc:
+                    if str(exc) == 'prior_cost_unknown_reconcile_before_retry':
+                        try:
+                            settle_unsettled_run_for_operator(
+                                rd, verified_by='execute_plan',
+                                mapping_source=f"plan_resume:{plan['plan_id']}",
+                                state=eff_state)
+                        except TypeError:
+                            settle_unsettled_run_for_operator(state=eff_state,
+                                                              task_id=task_id)
+                except Exception:
+                    pass
+                prior.append(rdata)
+        if escalate_failed and prior and prior[-1].get('status') == 'blocked':
+            model = (node.get('fallback_teacher_model') or SMART_MODEL)
+            node['model'] = model
+            smart_esc = is_smart_tier_model(model)
+            limits_src = SMART_TIER_LIMITS if smart_esc else LIMITS
+            for key, (default, maximum) in limits_src.items():
+                value = node.get(key, default)
+                if smart_esc and value < default:
+                    value = default
+                if value > default and not node.get('limit_reason'):
+                    node['limit_reason'] = 'plan_resume_escalation'
+                node[key] = min(value, maximum)
+        return node
+
+    def _save_plan_checkpoint(final_status=None, wave_idx=None, wave_nodes=None,
+                              total_cost=None, total_steps=None, models=None):
+        if not checkpointing:
+            return
+        ck = {}
+        if plan_ckpt_path.is_file():
+            try:
+                ck = json.loads(plan_ckpt_path.read_text())
+            except (OSError, ValueError):
+                ck = {}
+        if not isinstance(ck, dict):
+            ck = {}
+        ck['plan_id'] = plan['plan_id']
+        ck['status'] = final_status or ck.get('status') or 'running'
+        ck_waves = list(ck.get('waves') or [])
+        if wave_idx is not None:
+            while len(ck_waves) <= wave_idx:
+                ck_waves.append({'wave': len(ck_waves), 'nodes': {}})
+            existing = dict((ck_waves[wave_idx] or {}).get('nodes') or {})
+            existing.update(wave_nodes or {})
+            ck_waves[wave_idx] = {'wave': wave_idx, 'nodes': existing}
+        ck['waves'] = ck_waves
+        ck['nodes'] = [n['task_id'] for n in plan['nodes']]
+        if total_cost is not None:
+            ck['total_cost'] = total_cost
+        if total_steps is not None:
+            ck['total_steps'] = total_steps
+        if models is not None:
+            ck['models'] = list(models)
+        plan_ckpt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_write(plan_ckpt_path, ck)
+
+    resumed_results = {}
+    reused_waves = set()
+    if resume and plan_ckpt_path.is_file():
+        try:
+            checkpoint = json.loads(plan_ckpt_path.read_text())
+        except (OSError, ValueError):
+            checkpoint = {}
+        ck_waves = (checkpoint or {}).get('waves') or []
+        candidate = 0
+        for wave_idx, wave in enumerate(plan['waves']):
+            node_map = ((ck_waves[wave_idx] if wave_idx < len(ck_waves) else None)
+                        or {}).get('nodes') or {}
+            if not all((node_map.get(n['task_id']) or {}).get('status')
+                       in _PLAN_PASS_OR_REUSED for n in wave):
+                break
+            candidate = wave_idx + 1
+        chosen = 0
+        for prefix in range(candidate, 0, -1):
+            expected_hashes = {}
+            for wi in range(prefix):
+                node_map = ((ck_waves[wi] if wi < len(ck_waves) else None)
+                            or {}).get('nodes') or {}
+                for node in plan['waves'][wi]:
+                    expected_hashes.update(
+                        (node_map.get(node['task_id']) or {}).get('post_hashes') or {})
+            ok = True
+            for f, exp_sha in expected_hashes.items():
+                try:
+                    live = file_hashes([f])[f]
+                except Exception:
+                    ok = False
+                    break
+                if live != exp_sha:
+                    ok = False
+                    break
+            if ok:
+                chosen = prefix
+                break
+        for wi in range(chosen):
+            node_map = ((ck_waves[wi] if wi < len(ck_waves) else None)
+                        or {}).get('nodes') or {}
+            reused_waves.add(wi)
+            for node in plan['waves'][wi]:
+                entry = node_map.get(node['task_id']) or {}
+                resumed_results[node['task_id']] = {
+                    'task_id': node['task_id'],
+                    'status': 'reused_from_checkpoint',
+                    'wave': wi,
+                    'cost': 0.0,
+                    'steps': 0,
+                    'post_hashes': dict(entry.get('post_hashes') or {}),
+                }
+
     actual_runner = _run_plan_node if runner is execute else runner
 
     for wave_idx, wave in enumerate(plan['waves']):
+        if wave_idx in reused_waves:
+            for node in wave:
+                node_results.append(dict(resumed_results[node['task_id']]))
+            continue
         try:
             report_herdr_task(f"{plan['plan_id']}/wave-{wave_idx}", 'working',
                               step=wave_idx, max_steps=len(plan['waves']),
@@ -5414,7 +6225,8 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
         staged_payloads: dict[int, tuple] = {}
         if len(wave) == 1:
             try:
-                results[wave[0]['task_id']] = actual_runner(dict(wave[0]))
+                results[wave[0]['task_id']] = actual_runner(
+                    _prepare_resume_node(dict(wave[0])))
             except Exception as exc:  # noqa: BLE001 - surfaced as blocked node
                 results[wave[0]['task_id']] = {
                     'task_id': wave[0]['task_id'], 'status': 'blocked',
@@ -5422,7 +6234,7 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
         else:
             parallel_nodes = []
             for node in wave:
-                node_copy = dict(node)
+                node_copy = _prepare_resume_node(dict(node))
                 node_copy['worktree'] = True
                 parallel_nodes.append(node_copy)
             commit_queue = OrderedCommitQueue(total=len(parallel_nodes))
@@ -5431,7 +6243,12 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
 
             def _run_and_commit(position, node):
                 try:
-                    res = actual_runner(dict(node))
+                    # H-100d: parallel execute-mode nodes defer their
+                    # origin_files commit until the wave barrier succeeds.
+                    if runner is execute:
+                        res = _run_plan_node(dict(node), defer_commit=True)
+                    else:
+                        res = actual_runner(dict(node))
                 except Exception as exc:  # noqa: BLE001
                     commit_queue.abandon(position)
                     return ({'task_id': node['task_id'], 'status': 'blocked',
@@ -5492,15 +6309,16 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
         failed_node_id = None
         for node in wave:
             res = results.get(node['task_id']) or {}
-            if res.get('status') == 'blocked' \
-                    or res.get('status') not in _PLAN_SUCCESS_STATUSES:
+            if res.get('status') not in _PLAN_PASS_OR_REUSED \
+                    or node['task_id'] in wave_conflicts:
                 first_failed = res
                 failed_node_id = node['task_id']
                 break
         if first_failed is not None:
             status = 'blocked'
             failed_node = failed_node_id or first_failed.get('task_id')
-            reason = first_failed.get('reason') or 'node_failed'
+            reason = (wave_conflicts.get(failed_node_id)
+                      or first_failed.get('reason') or 'node_failed')
             for rem_idx, rem_wave in enumerate(plan['waves'][wave_idx + 1:], wave_idx + 1):
                 for n in rem_wave:
                     node_results.append({'task_id': n['task_id'],
@@ -5537,10 +6355,29 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
                 break
         if status == 'blocked':
             break
+        # H-100d: checkpoint strictly after the whole wave committed cleanly.
+        _save_plan_checkpoint(
+            wave_idx=wave_idx,
+            wave_nodes={
+                n['task_id']: {
+                    'status': (results.get(n['task_id']) or {}).get('status'),
+                    'post_hashes': file_hashes(n['files']),
+                    'cost': (results.get(n['task_id']) or {}).get('cost'),
+                    'steps': (results.get(n['task_id']) or {}).get('steps'),
+                    'model': n.get('model'),
+                } for n in wave})
 
     if status == 'succeeded' and plan.get('final_test_argv') is not None:
+        argv_final = plan['final_test_argv']
+        env_final = None
+        if runner is execute:
+            argv_final = resolve_pytest_test_argv(argv_final, plan['directory'])
+            env_final = {**os.environ, **build_test_env_overrides({
+                'directory': plan['directory'],
+                'files': [f for n in plan['nodes'] for f in n['files']],
+                'test_argv': argv_final})}
         try:
-            proc = subprocess.run(plan['final_test_argv'], cwd=plan['directory'],
+            proc = subprocess.run(argv_final, cwd=plan['directory'], env=env_final,
                                   capture_output=True, text=True, timeout=120)
             final_test_returncode = proc.returncode
             if proc.returncode != 0:
@@ -5560,6 +6397,11 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
                           reason=reason)
     except Exception:
         pass
+    if status == 'succeeded':
+        _save_plan_checkpoint(
+            final_status='succeeded', total_cost=total_cost,
+            total_steps=total_steps,
+            models=sorted({n.get('model') for n in plan['nodes'] if n.get('model')}))
     return {
         'plan_id': plan['plan_id'],
         'status': status,
@@ -5573,6 +6415,10 @@ def execute_plan(raw_plan, *, runner=execute, state=None):
     }
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ('quick', 'resume', 'revert', 'diff',
+                                              'doctor', 'provenance'):
+        from .cli import main as cli_main
+        return cli_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['run', 'check', 'inspect', 'reconcile'])
     parser.add_argument('task_json', type=Path)

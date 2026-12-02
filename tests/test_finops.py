@@ -1,8 +1,17 @@
 """Unit tests for finops window-read tracking and recoverable edit errors."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from harness.finops import metrics, violation
+from harness.finops import (
+    metrics,
+    prior_cost,
+    resolved_cost,
+    settle_unsettled_run_for_operator,
+    violation,
+)
 
 
 def _snap(messages):
@@ -123,6 +132,138 @@ class TestNewStallCounters(unittest.TestCase):
         m = metrics(_snap(msgs))
         self.assertEqual(m['reasoning_only_streak'], 3)
         self.assertIsNone(violation(m, 1e9, 25))
+
+
+class TestH99FinopsSyntheticRejectionsAndObsReads(unittest.TestCase):
+    def _completed_tool(self, name, out_text):
+        return {
+            'type': 'tool', 'name': name,
+            'state': {'status': 'completed',
+                      'input': {'path': '/a.py', 'oldString': 'a', 'newString': 'b'},
+                      'output': out_text},
+        }
+
+    def _v2_completed_tool(self, name, out_text):
+        return {
+            'type': 'tool', 'name': name,
+            'state': {'status': 'completed',
+                      'input': {'path': '/a.py', 'oldString': 'a', 'newString': 'b'},
+                      'content': [{'type': 'text', 'text': out_text}]},
+        }
+
+    def test_v1_v2_synthetic_rejections_count_as_errors(self):
+        cases = [
+            ('harness_multiedit', '[HARNESS MULTIEDIT REJECTED] Edit #1 had 0 matches'),
+            ('harness_apply_patch', '[HARNESS PATCH ROLLED BACK] anchor not found'),
+            ('harness_multiedit', '[HARNESS MULTIEDIT ERROR] Permission denied: /a.py'),
+            ('harness_apply_patch', 'Failed to read /a.py before patching'),
+        ]
+        for variant, maker in (('v1', self._completed_tool), ('v2', self._v2_completed_tool)):
+            for name, out_text in cases:
+                with self.subTest(variant=variant, tool=name):
+                    msgs = [_msg([_read('/a.py', 1)]),
+                            _msg([maker(name, out_text)])]
+                    m = metrics(_snap(msgs))
+                    # Recoverable or keyed-error, but never a real edit and
+                    # never a wipe of earlier window reads.
+                    self.assertEqual(m['write_edit_calls'], 0)
+                    self.assertEqual(m['recoverable_errors'] + m['errors'], 1)
+                    self.assertEqual(m['window_reads'], 1)
+
+    def test_distinct_non_recoverable_messages_do_not_collide(self):
+        a = '[HARNESS MULTIEDIT ERROR] Permission denied: /a.py'
+        b = '[HARNESS MULTIEDIT ERROR] Permission denied: /b.py'
+        # Same turn: distinct out_text keys stay separate (max per key = 1);
+        # two identical messages accumulate to 2 because keying is on out_text.
+        msgs = [_msg([self._completed_tool('harness_multiedit', a),
+                      self._completed_tool('harness_multiedit', b),
+                      self._completed_tool('harness_multiedit', a)]),
+                ]
+        m = metrics(_snap(msgs))
+        self.assertEqual(m['write_edit_calls'], 0)
+        self.assertEqual(m['errors'], 2)
+
+    def test_observation_slice_reads_reset_after_real_edit(self):
+        obs_paths = ('/tmp/hb-abc123def456/observations/obs_0123456789abcdef.txt',
+                     '/private/tmp/hb-abc123def456/observations/obs_0123456789abcdef.txt')
+        msgs = [_msg([_read(p, 1)]) for p in obs_paths]
+        msgs.append(_msg([_edit('/a.py')]))
+        m = metrics(_snap(msgs))
+        self.assertEqual(m['write_edit_calls'], 1)
+        self.assertEqual(m['file_reads'], 0)
+        self.assertEqual(m['window_reads'], 0)
+
+
+class TestH100OperatorSettlement(unittest.TestCase):
+    def _make_run(self, state, task_id, result, requests=None):
+        run_dir = Path(state) / 'runs' / task_id.replace('/', '_')
+        run_dir.mkdir(parents=True)
+        (run_dir / 'result.json').write_text(json.dumps(result) + '\n')
+        if requests is not None:
+            (run_dir / 'requests.json').write_text(json.dumps(requests) + '\n')
+        return run_dir
+
+    def _settle(self, run_dir, state, fetch=None):
+        return settle_unsettled_run_for_operator(
+            run_dir, verified_by='operator', mapping_source='manual_audit',
+            state=state, fetch=fetch)
+
+    def test_already_reconciled_returns_cost_without_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            result = {'task_id': 't-a', 'session_id': 's-a', 'status': 'blocked',
+                      'cost': 0.03}
+            run_dir = self._make_run(state, 't-a', result)
+            before = (run_dir / 'result.json').read_text()
+            out = self._settle(run_dir, state)
+            self.assertTrue(out['already_reconciled'])
+            self.assertEqual(out['cost'], 0.03)
+            self.assertEqual((run_dir / 'result.json').read_text(), before)
+
+    def test_dead_pending_run_without_ledger_settles_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            result = {'task_id': 't-b', 'session_id': None, 'status': 'pending',
+                      'observed_cost': None}
+            run_dir = self._make_run(state, 't-b', result)
+            out = self._settle(run_dir, state)
+            self.assertNotIn('already_reconciled', out)
+            updated = json.loads((run_dir / 'result.json').read_text())
+            self.assertEqual(updated['status'], 'blocked')
+            self.assertEqual(updated['reason'], 'orphaned_supervisor')
+            self.assertEqual(resolved_cost(run_dir / 'result.json', updated), 0.01)
+            self.assertEqual(prior_cost(state, 't-b'), 0.01)
+
+    def test_in_flight_row_with_local_cost_settles_via_conservative_step_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            result = {'task_id': 't-c', 'session_id': 's-c', 'status': 'blocked',
+                      'observed_cost': 0.005}
+            requests = {'session_id': 's-c', 'requests': [
+                {'ordinal': 1, 'state': 'in_flight', 'cost': 0.005}]}
+            run_dir = self._make_run(state, 't-c', result, requests)
+            record = self._settle(run_dir, state)
+            self.assertEqual(record['cost'], 0.01)
+            self.assertEqual(record['billing'][0]['resolution'], 'conservative_step_cap')
+
+    def test_unfinished_billing_response_falls_back_to_operator_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            result = {'task_id': 't-d', 'session_id': 's-d', 'status': 'blocked'}
+            requests = {'session_id': 's-d', 'requests': [
+                {'ordinal': 1, 'state': 'in_flight', 'cost': None,
+                 'provider_request_ids': ['gen-abc123_-XYZ']}]}
+            run_dir = self._make_run(state, 't-d', result, requests)
+
+            def fake_fetch(gid):
+                return {'id': gid, 'total_cost': None, 'finish_reason': None,
+                        'native_finish_reason': None}
+
+            record = self._settle(run_dir, state, fetch=fake_fetch)
+            bill = record['billing'][0]
+            self.assertEqual(bill['resolution'], 'operator_aborted_stream_cap')
+            self.assertEqual(bill['id'], 'gen-abc123_-XYZ')
+            self.assertGreaterEqual(record['cost'], 0.01)
 
 
 if __name__ == '__main__':

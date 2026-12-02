@@ -68,7 +68,7 @@ from harness.sandbox import (GuardError, _PYTEST_PROBE_CACHE,
                              _snapshot_files_for_feedback,
                              build_micro_repair_prompt, build_prior_attempt_feedback, capture_files,
                              compute_repair_max_steps, compute_repair_timeout_seconds, config_for, execute,
-                             file_hashes, isolated_worktree, locks,
+                             file_hashes, isolated_worktree, locks, interruptions,
                              execute_plan, main as sandbox_main, model_run,
                              owned_process, preflight, resolve_pytest_test_argv,
                              run_best_of_2, run_group_rollout, run_task, stop_group,
@@ -3183,7 +3183,7 @@ sys.exit(1)
                 validate_task(dict(base, candidate_models=['a', 'b', 'c']))
             t = validate_task(dict(base, strategy='best_of_2'))
             self.assertEqual(t['candidate_models'],
-                             [DEFAULT_MODEL, 'openrouter/deepseek/deepseek-v4.1-flash-1017'])
+                             [DEFAULT_MODEL, 'openrouter/z-ai/glm-5.3'])
             good = sorted(MODELS | TEACHER_MODELS)[0]
             t2 = validate_task(dict(base, candidate_models=[good]))
             self.assertEqual(t2['candidate_models'], [good])
@@ -3267,7 +3267,7 @@ sys.exit(1)
             out = json.loads(buf.getvalue())
             self.assertEqual(out['status'], 'validation_passed_review_required')
             self.assertEqual(out['candidates_run'], 2)
-            self.assertEqual(out['winning_model'], 'openrouter/deepseek/deepseek-v4.1-flash-1017')
+            self.assertEqual(out['winning_model'], 'openrouter/z-ai/glm-5.3')
             self.assertEqual(out['steps'], 2)
             self.assertAlmostEqual(out['cost'], 0.03)
             with open(target, 'r', encoding='utf-8') as fh:
@@ -10079,7 +10079,7 @@ class H81EgressTests(unittest.TestCase):
         from harness.routing import (CODEX_MINI_MODEL, FP8_PROVIDER_ROUTING,
                                      MODEL_PROVIDER_PREFS, SMART_MODEL,
                                      SMART_TIER_MODELS)
-        self.assertEqual(SMART_MODEL, 'openrouter/deepseek/deepseek-v4.1-flash-1017')
+        self.assertEqual(SMART_MODEL, 'openrouter/z-ai/glm-5.3')
         self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
         self.assertEqual(MODEL_PROVIDER_PREFS['openrouter/deepseek/deepseek-v4.1-flash-1017'],
                          FP8_PROVIDER_ROUTING)
@@ -10160,7 +10160,7 @@ class H81EgressTests(unittest.TestCase):
         finally:
             proxy.shutdown()
 
-        self.assertEqual(SMART_MODEL, 'openrouter/deepseek/deepseek-v4.1-flash-1017')
+        self.assertEqual(SMART_MODEL, 'openrouter/z-ai/glm-5.3')
         self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
         self.assertEqual(MODEL_PROVIDER_PREFS[
             'openrouter/deepseek/deepseek-v4.1-flash-1017'], FP8_PROVIDER_ROUTING)
@@ -11259,6 +11259,480 @@ class TestPost743ed98RuntimeClosure(HarnessTestCase):
             run_dirs2 = list((Path(state_dir2) / 'runs').iterdir())
             res2 = json.loads((run_dirs2[0] / 'result.json').read_text(encoding='utf-8'))
             self.assertEqual(res2.get('reason'), 'reward_hacking_detected')
+
+
+class TestH99ProxyArchiveBreakevenAndToolsPrefix(unittest.TestCase):
+    """H-99: observation archiving, KV-cache breakeven and compaction tools prefix."""
+
+    def test_compute_kv_cache_breakeven_turns(self):
+        from harness.guards import compute_kv_cache_breakeven_turns
+
+        before = [
+            {'role': 'tool', 'content': 'x' * 4000},
+            {'role': 'user', 'content': 'y' * 8000},
+        ]
+        after = [
+            {'role': 'tool', 'content': 'short'},
+            {'role': 'user', 'content': 'y' * 8000},
+        ]
+        res = compute_kv_cache_breakeven_turns(before, after)
+        self.assertIsInstance(res, float)
+        self.assertGreater(res, 0)
+        self.assertEqual(
+            compute_kv_cache_breakeven_turns(
+                before, after, cache_write_read_ratio=1.0),
+            0.0)
+
+    def test_archive_tool_observation_rejects_symlink(self):
+        from harness.guards import archive_tool_observation
+
+        root = Path(tempfile.mkdtemp(prefix='h99-archive-'))
+        real = root / 'real'
+        real.mkdir()
+        link = root / 'link'
+        link.symlink_to(real, target_is_directory=True)
+        self.assertIsNone(archive_tool_observation('payload text', link))
+
+    def _noisy(self):
+        return ('=== FAILURES ===\n' + 'Traceback (most recent call last):\n'
+                + ('E   AssertionError: boom\n' * 80) + 'short test summary info\n'
+                + 'FAILED tests/test_x.py::test_y - AssertionError\n')
+
+    def test_prune_noisy_tool_outputs_preserves_saved_to_all_shapes(self):
+        from harness.guards import prune_noisy_tool_outputs
+
+        archive = Path(tempfile.mkdtemp(prefix='h99-prune-'))
+        noisy = self._noisy()
+        messages = [
+            {'role': 'tool', 'content': noisy},
+            {'role': 'tool', 'content': [{'type': 'text', 'text': noisy}]},
+            {'role': 'user', 'content': [
+                {'type': 'tool_result', 'content': noisy}]},
+            {'role': 'user', 'content': [
+                {'type': 'tool_result', 'content': [{'type': 'text', 'text': noisy}]}]},
+        ]
+        pruned, count = prune_noisy_tool_outputs(
+            messages, max_tool_chars=400, archive_dir=archive)
+        self.assertEqual(count, 4)
+        texts = []
+        for msg in pruned:
+            content = msg.get('content')
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    if isinstance(block.get('text'), str):
+                        texts.append(block['text'])
+                    inner = block.get('content')
+                    if isinstance(inner, str):
+                        texts.append(inner)
+                    elif isinstance(inner, list):
+                        for sub in inner:
+                            if isinstance(sub, dict) and isinstance(sub.get('text'), str):
+                                texts.append(sub['text'])
+        self.assertEqual(len(texts), 4)
+        for text in texts:
+            self.assertIn('saved_to=', text)
+        files = list(archive.glob('obs_*.txt'))
+        self.assertEqual(len(files), 1)
+
+        # Re-pruning an already-archived message keeps the original pointer.
+        pointer = files[0]
+        already = {'role': 'tool', 'content':
+                   'digest\n[HARNESS SWE-PRUNER: noisy test output compacted] '
+                   f'(saved_to={pointer})'}
+        out, _ = prune_noisy_tool_outputs([already], max_tool_chars=400, archive_dir=archive)
+        self.assertIn(f'saved_to={pointer}', out[0]['content'])
+
+    def test_compact_context_window_archives_with_saved_pointer(self):
+        from harness.guards import compact_context_window
+
+        archive = Path(tempfile.mkdtemp(prefix='h99-ctx-'))
+        filler = 'X' * 900
+        messages = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'tool', 'content': 'line\n' * 80},
+            {'role': 'assistant', 'content': filler},
+            {'role': 'user', 'content': filler},
+            {'role': 'assistant', 'content': 'recent'},
+        ]
+        out, _stats = compact_context_window(
+            messages, max_context_tokens=200, keep_recent_messages=2,
+            protected_files=[], archive_dir=archive)
+        joined = json.dumps(out)
+        self.assertIn('HARNESS CONTEXT BUDGET', joined)
+        self.assertTrue(list(archive.glob('obs_*.txt')))
+        self.assertIn('saved_to=', joined)
+
+    def test_check_egress_payload_unbounded_and_responses_shape(self):
+        from harness.guards import check_egress_payload
+
+        payload = {
+            'model': 'openrouter/z-ai/glm-5.3-flash',
+            'instructions': 'Use tools carefully.',
+            'input': [{'role': 'user', 'content': 'list files'}],
+        }
+        self.assertEqual(
+            check_egress_payload(payload, allowed_models=None,
+                                 allowed_phi_tokens=None,
+                                 max_payload_bytes=None,
+                                 enforce_phi_canaries=True),
+            [])
+
+    def test_multiedit_and_context_patch_reject_noop(self):
+        from harness.guards import apply_context_patch, apply_transactional_multiedit
+
+        src = 'def f():\n    return 1\n'
+        ok, updated, _ = apply_transactional_multiedit(
+            src, [{'oldString': '    return 1', 'newString': '    return 1'}])
+        self.assertFalse(ok)
+        self.assertEqual(updated, src)
+        noop_patch = '@@ def f():\n     return 1\n@@ def f():\n     return 1\n'
+        ok_patch, updated_patch, _ = apply_context_patch(src, noop_patch)
+        self.assertFalse(ok_patch)
+        self.assertEqual(updated_patch, src)
+
+    def test_compaction_summary_detection_and_tools_prefix(self):
+        from harness.proxy import _endpoint_kind_for, _is_compaction_summary_request
+
+        self.assertEqual(_endpoint_kind_for('/api/v1/chat/completions'), 'chat')
+        self.assertEqual(_endpoint_kind_for('/api/v1/responses/'), 'responses')
+        self.assertIsNone(_endpoint_kind_for('/api/v1/models'))
+        messages = [
+            {'role': 'system', 'content': 'sys'},
+            {'role': 'user', 'content': 'work'},
+            {'role': 'user', 'content': 'Please summarize the conversation.'},
+        ]
+        self.assertTrue(_is_compaction_summary_request(
+            {'messages': messages}, '/chat/completions', {}))
+        self.assertTrue(_is_compaction_summary_request(
+            {'messages': messages}, '/chat/completions', {'X-Harness-Compaction': '1'}))
+        self.assertFalse(_is_compaction_summary_request(
+            {'messages': messages, 'tools': [{'type': 'function'}]},
+            '/chat/completions', {'X-Harness-Compaction': '1'}))
+
+    def test_proxy_egress_before_archive_breakeven_and_compaction_tools_restore(self):
+        import http.client
+        import urllib.parse
+        from harness.proxy import _canonical_model_key
+
+        archive = Path(tempfile.mkdtemp(prefix='h99-e2e-'))
+        upstream, captured = _scripted_upstream([{'status': 200}] * 8)
+        upstream_base = 'http://127.0.0.1:%d' % upstream.server_address[1]
+        fake_secret = 'sk-or-' + 'v1-' + 'a' * 36
+
+        with openrouter_proxy(lambda: None, upstream_url=upstream_base,
+                              default_model=GLM,
+                              fallback_teacher_model=DEEPSEEK,
+                              enforce_egress_guard=True,
+                              observation_archive_dir=archive,
+                              max_steps=40) as proxy:
+            parsed = urllib.parse.urlparse(proxy.base_url)
+
+            def post(payload, extra_headers=None):
+                conn = http.client.HTTPConnection(
+                    parsed.hostname, parsed.port, timeout=15)
+                headers = {'Content-Type': 'application/json'}
+                headers.update(extra_headers or {})
+                try:
+                    conn.request('POST', '/v1/chat/completions',
+                                 body=json.dumps(payload), headers=headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    return resp.status, data
+                finally:
+                    conn.close()
+
+            # (1) oversized payload with a secret mid-output must be blocked
+            # BEFORE anything is archived or compacted.
+            big = 'a' * 130000 + fake_secret + 'b' * 140000
+            status, _ = post({'model': GLM, 'messages': [
+                {'role': 'user', 'content': big}]})
+            self.assertEqual(status, 400)
+            self.assertEqual(list(archive.glob('obs_*.txt')), [])
+            self.assertEqual(captured, [])
+
+            # (2) clean noisy tool output is archived with a saved_to pointer
+            noisy = self._noisy() * 8
+            status, _ = post({'model': GLM, 'messages': [
+                {'role': 'user', 'content': 'run tests'},
+                {'role': 'tool', 'content': noisy}]})
+            self.assertEqual(status, 200)
+            files = list(archive.glob('obs_*.txt'))
+            self.assertTrue(files)
+            self.assertIn('saved_to=', json.dumps(captured[-1]))
+
+            # (3) a compaction request restores the cached tools prefix and
+            # does not count as a turn or escalate to the fallback teacher.
+            tools = [{'type': 'function',
+                      'function': {'name': 'read',
+                                   'parameters': {'type': 'object',
+                                                  'properties': {}}}}]
+            status, _ = post({'model': GLM, 'messages': [
+                {'role': 'user', 'content': 'hi'}], 'tools': tools})
+            self.assertEqual(status, 200)
+            turn_before = proxy._turn_count
+            messages = [
+                {'role': 'system', 'content': 'sys'},
+                {'role': 'user', 'content': 'work'},
+                {'role': 'user', 'content': 'summarize the conversation'},
+            ]
+            status, _ = post({'model': GLM, 'messages': messages},
+                             {'X-Harness-Compaction': '1'})
+            self.assertEqual(status, 200)
+            self.assertEqual(proxy._turn_count, turn_before)
+            sent = captured[-1]
+            self.assertEqual(sent.get('tool_choice'), 'none')
+            self.assertEqual(
+                [t.get('function', {}).get('name') for t in sent.get('tools', [])],
+                ['read'])
+            self.assertNotEqual(sent.get('model'), DEEPSEEK)
+
+            # (4) reset_session clears the stop event and tools prefix cache.
+            proxy.stop_event.set()
+            with proxy._lock:
+                proxy._session_tools_prefix[('chat', _canonical_model_key(GLM))] = [
+                    {'type': 'function', 'function': {'name': 'stale'}}]
+            proxy.reset_session()
+            self.assertFalse(proxy.stop_event.is_set())
+            self.assertEqual(dict(proxy._session_tools_prefix), {})
+
+
+class TestH100WireAndSeatbeltFixes(unittest.TestCase):
+    """H-100: wire, seatbelt and thread reliability fixes."""
+
+    def _proxy_ctx(self, **kwargs):
+        import inspect
+        params = inspect.signature(openrouter_proxy).parameters
+        if 'gate' not in kwargs:
+            kwargs['gate'] = lambda *args, **kw: None
+        if not any(p.kind is p.VAR_KEYWORD for p in params.values()):
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+        return openrouter_proxy(**kwargs)
+
+    # (a) stop_group PermissionError fallback -------------------------------
+    def test_stop_group_permission_error_falls_back_to_send_signal(self):
+        import unittest.mock as _mock
+        import signal as _signal
+        import subprocess as _subprocess
+
+        proc = _mock.MagicMock()
+        proc.poll.return_value = None  # still alive
+        proc.pid = 4242
+        # killpg denied once for TERM, fine afterwards
+        killpg_calls = []
+
+        def fake_killpg(pid, sig):
+            killpg_calls.append(sig)
+            if sig == _signal.SIGTERM:
+                raise PermissionError('denied')
+        proc.wait.return_value = 0
+        with _mock.patch.object(_subprocess.os, 'killpg', side_effect=fake_killpg):
+            with _mock.patch.object(proc, 'send_signal') as send_sig:
+                stop_group(proc)
+        self.assertIn(_signal.SIGTERM, killpg_calls)
+        send_sig.assert_called_once_with(_signal.SIGTERM)
+
+    # (b) interruptions() in a background thread ---------------------------
+    def test_interruptions_runs_cleanly_in_background_thread(self):
+        result = {}
+
+        def run():
+            try:
+                with interruptions():
+                    pass
+                result['ok'] = True
+            except ValueError as exc:
+                result['ok'] = False
+                result['err'] = str(exc)
+
+        t = threading.Thread(target=run)
+        t.start()
+        t.join(timeout=5)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(result.get('ok'), result.get('err'))
+
+    # (c) dual-patch precedence --------------------------------------------
+    def test_effective_thresholds_dual_patch_precedence(self):
+        import unittest.mock as _mock
+        import harness.proxy as proxy_mod
+
+        fake_og = _mock.MagicMock()
+        fake_og.PROVIDER_MAX_STREAM_SECONDS = 95.0  # default -> ignored
+        fake_og.PROVIDER_MIN_STREAM_TOK_PER_SEC = 3.0  # non-default -> wins
+
+        with _mock.patch.dict(sys.modules, {'opencode_guard': fake_og}):
+            # proxy global is default; og has default -> proxy default
+            self.assertEqual(proxy_mod._effective_max_stream_seconds(), 95.0)
+            # proxy global is default; og has non-default -> og wins
+            self.assertEqual(proxy_mod._effective_min_stream_tps(), 3.0)
+            # proxy global patched (non-default) -> proxy wins even over og
+            with _mock.patch.object(proxy_mod, 'PROVIDER_MAX_STREAM_SECONDS', 0.08,
+                                    create=True):
+                self.assertEqual(proxy_mod._effective_max_stream_seconds(), 0.08)
+
+    # helpers for SSE tests -------------------------------------------------
+    def _sse_post(self, base_url):
+        import http.client
+        import urllib.parse
+        parsed = urllib.parse.urlparse(base_url)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=20)
+        try:
+            conn.request('POST', '/v1/chat/completions',
+                         body=json.dumps({'model': GLM, 'stream': True,
+                                          'messages': [{'role': 'user', 'content': 'hi'}]}),
+                         headers={'Content-Type': 'application/json'})
+            resp = conn.getresponse()
+            data = resp.read()
+            return resp.status, data
+        finally:
+            conn.close()
+
+    # (d) SSE wall-clock cap -----------------------------------------------
+    def test_sse_wall_timeout_demotes_and_never_pins_sticky(self):
+        import unittest.mock as _mock
+        import harness.proxy as proxy_mod
+        import time
+
+        state = {'calls': 0}
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(length)
+                state['calls'] += 1
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('X-OpenRouter-Provider', 'Z-AI')
+                self.end_headers()
+                # First real token immediately (passes preflight).
+                payload = json.dumps({'choices': [{'delta': {'content': 'a'}}]}).encode()
+                self.wfile.write(b'data: ' + payload + b'\n\n')
+                self.wfile.flush()
+                # Then an inter-chunk stall far longer than the cap.
+                time.sleep(3.0)
+
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        try:
+            with _mock.patch.object(proxy_mod, 'PROVIDER_MAX_STREAM_SECONDS', 0.08,
+                                    create=True):
+                with self._proxy_ctx(upstream_url=base, request_timeout=15.0) as proxy:
+                    port = proxy.server_address[1]
+                    status, body = self._sse_post('http://127.0.0.1:%d' % port)
+                    entry = proxy.request_entries[-1] if getattr(proxy, 'request_entries', None) else None
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
+        self.assertEqual(status, 200)
+        self.assertIn(b'sse_stream_wall_timeout', body)
+        self.assertIsNone(proxy.sticky_provider)
+        self.assertIn('z-ai', proxy.degraded_providers)
+        if entry is not None:
+            self.assertEqual(entry.get('error'), 'sse_stream_wall_timeout')
+
+    # (e) slow-drip vs fast stream -----------------------------------------
+    def test_slow_drip_stream_demoted_fast_stream_pins_sticky(self):
+        import http.client
+        import time
+        import unittest.mock as _mock
+        import harness.proxy as proxy_mod
+
+        state = {'calls': 0, 'mode': 'slow'}
+
+        class _Upstream(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                self.rfile.read(length)
+                state['calls'] += 1
+                mode = state['mode']
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('X-OpenRouter-Provider', 'Z-AI')
+                self.end_headers()
+                if mode == 'slow':
+                    # TTFT fast (passes preflight), then a tiny drip over a long window.
+                    payload = json.dumps({'choices': [{'delta': {'content': 'a'}}]}).encode()
+                    self.wfile.write(b'data: ' + payload + b'\n\n')
+                    self.wfile.flush()
+                    time.sleep(0.09)
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+                elif mode == 'disconnect':
+                    payload = json.dumps({'choices': [{'delta': {'content': 'a' * 512}}]}).encode()
+                    try:
+                        for _ in range(12):
+                            self.wfile.write(b'data: ' + payload + b'\n\n')
+                            self.wfile.flush()
+                            time.sleep(0.02)
+                    except OSError:
+                        return
+                else:  # fast
+                    chunk = 'x' * 80
+                    payload = json.dumps({'choices': [{'delta': {'content': chunk}}],
+                                          'usage': {'output_tokens': 40,
+                                                    'prompt_tokens': 10, 'cost': 0.01}}).encode()
+                    self.wfile.write(b'data: ' + payload + b'\n\n')
+                    self.wfile.flush()
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+
+        upstream = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Upstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+        base = 'http://127.0.0.1:%d' % upstream.server_port
+        try:
+            patches = [
+                _mock.patch.object(proxy_mod, 'PROVIDER_STREAM_DURATION_THRESHOLD_SECONDS', 0.06, create=True),
+                _mock.patch.object(proxy_mod, 'PROVIDER_MIN_STREAM_TOK_PER_SEC', 50.0, create=True),
+            ]
+            with patches[0], patches[1]:
+                # --- slow-drip: below tps threshold -> demoted, never pinned
+                with self._proxy_ctx(upstream_url=base, request_timeout=15.0) as proxy:
+                    port = proxy.server_address[1]
+                    self._sse_post('http://127.0.0.1:%d' % port)
+                    self.assertIn('z-ai', proxy.degraded_providers)
+                    self.assertIsNone(proxy.sticky_provider)
+
+                # --- fast stream with usage + big deltas -> pins sticky
+                state['mode'] = 'fast'
+                hs = None
+                with self._proxy_ctx(upstream_url=base, request_timeout=15.0) as proxy:
+                    port = proxy.server_address[1]
+                    self._sse_post('http://127.0.0.1:%d' % port)
+                    self.assertEqual(proxy.sticky_provider, 'z-ai')
+
+                # --- mid-stream client disconnect -> never pins sticky
+                state['mode'] = 'disconnect'
+                with self._proxy_ctx(upstream_url=base, request_timeout=15.0) as proxy:
+                    port = proxy.server_address[1]
+                    import socket as _socket
+                    import struct as _struct
+                    raw_body = json.dumps({'model': GLM, 'stream': True,
+                                           'messages': [{'role': 'user', 'content': 'hi'}]}).encode()
+                    s = _socket.create_connection(('127.0.0.1', port), timeout=5)
+                    s.sendall(
+                        b'POST /v1/chat/completions HTTP/1.1\r\n'
+                        b'Host: 127.0.0.1\r\nContent-Type: application/json\r\n'
+                        + ('Content-Length: %d\r\n\r\n' % len(raw_body)).encode()
+                        + raw_body
+                    )
+                    s.recv(128)
+                    s.setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, _struct.pack('ii', 1, 0))
+                    s.close()
+                    time.sleep(0.35)
+                    self.assertIsNone(proxy.sticky_provider)
+        finally:
+            upstream.shutdown()
+            upstream.server_close()
 
 
 if __name__ == '__main__':

@@ -2267,5 +2267,549 @@ class PlanWaveAtomicityTests(unittest.TestCase):
             self.assertEqual((root / 'test_b.py').read_text(), 'b = 1\n')
 
 
+class TestH99SandboxActionFusionAndCriticQuotes(unittest.TestCase):
+    """H-99: action fusion (in-loop test_argv) staging/registration, private
+    tmp read allowlist, rejected-write hook skip, and evidence-preserving
+    diff critic verdicts."""
+
+    def setUp(self):
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = os.path.realpath(self._td.name)
+        self.target = os.path.join(self.root, 'target.py')
+        with open(self.target, 'w') as fh:
+            fh.write('a = 1\n')
+        self.task = make_task(self.root, [self.target])
+
+    def _model_task(self, os_sandbox):
+        task = dict(self.task)
+        task['mode'] = 'model'
+        task['test_argv'] = ['python3', '-m', 'unittest']
+        task['os_sandbox'] = os_sandbox
+        return task
+
+    def test_private_tmp_read_allowlist(self):
+        rules = rules_for(self.task)
+        for resource in ('/tmp/hb-abc123def456/tmp/foo.txt',
+                         '/private/tmp/hb-abc123def456/tmp/foo.txt'):
+            self.assertEqual(effective_effect(rules, 'read', resource), 'allow',
+                             resource)
+        payload = {'data': [{'id': 'guarded_worker',
+                             'steps': self.task['max_steps'],
+                             'permissions': rules}]}
+        verify_permissions(payload, self.task)
+
+    def _projected_argv(self, run_dir):
+        import json
+        plugin = os.path.join(run_dir, '.opencode', 'plugin', 'harness_guard.ts')
+        text = open(plugin, encoding='utf-8').read()
+        line = next(l for l in text.splitlines() if l.startswith('const TEST_ARGV:'))
+        return json.loads(line.split('=', 1)[1].strip().rstrip(';')), text
+
+    def test_config_for_stages_test_argv_test_only_and_strict(self):
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+        test_only_dir = os.path.join(self.root, 'run-test-only')
+        os.makedirs(test_only_dir)
+        config_for(self._model_task('test_only'), run_dir=test_only_dir)
+        argv, text = self._projected_argv(test_only_dir)
+        self.assertIsNotNone(argv)
+        self.assertTrue(argv)
+        if is_seatbelt_available():
+            self.assertEqual(argv[0], '/usr/bin/sandbox-exec')
+        self.assertIn('python3', argv)
+
+        strict_dir = os.path.join(self.root, 'run-strict')
+        os.makedirs(strict_dir)
+        config_for(self._model_task('strict'), run_dir=strict_dir)
+        strict_argv, _ = self._projected_argv(strict_dir)
+        self.assertEqual(strict_argv, ['python3', '-m', 'unittest'])
+        for marker in ('const TEST_CWD: string | null =', 'const TEST_ENV: Record<string, string> ='):
+            self.assertIn(marker, text)
+
+    def test_plugin_registers_v2_tools_and_fusion_markers(self):
+        run_dir = os.path.join(self.root, 'run-v2')
+        os.makedirs(run_dir)
+        stage_guard_plugin(run_dir, allowed_files=(self.target,),
+                           read_only_files=(),
+                           test_argv=['python3', '-m', 'unittest'],
+                           test_cwd=self.root,
+                           test_env={'PYTHONDONTWRITEBYTECODE': '1'})
+        text = open(os.path.join(run_dir, '.opencode', 'plugin',
+                                 'harness_guard.ts'), encoding='utf-8').read()
+        for marker in ('api.tool.transform', 'reg.add', 'harness_multiedit',
+                       'harness_apply_patch', '{ output: out, content',
+                       'run_tests', 'cwd: TEST_CWD', 'ACTION FUSION'):
+            self.assertIn(marker, text)
+        self.assertIn('!isRejectedWrite', text)
+        self.assertIn('const isRejectedWrite', text)
+
+    def test_run_tests_executes_after_edit_when_bun_present(self):
+        import shutil
+        import subprocess
+        bun = shutil.which('bun')
+        if not bun:
+            self.skipTest('bun not installed')
+        run_dir = os.path.join(self.root, 'run-fusion')
+        os.makedirs(run_dir)
+        plugin = stage_guard_plugin(run_dir, allowed_files=(self.target,),
+                                    read_only_files=(),
+                                    test_argv=['/bin/echo', 'ok'],
+                                    test_cwd=self.root, test_env={})
+        plugin_dir = plugin.parent
+        driver = plugin_dir / 'driver.ts'
+        driver.write_text(
+            'import pluginDefault from "./harness_guard.ts";\n'
+            'const added: Record<string, any> = {};\n'
+            'await pluginDefault.setup({ tool: { transform: async (fn: any) => fn({ add: (d: any) => { added[d.name] = d; } }) } });\n'
+            'const tool: any = added["harness_multiedit"];\n'
+            'if (!tool || typeof tool.execute !== "function") { throw new Error("NO_V2_TOOL"); }\n'
+            'const res = await tool.execute({ filePath: process.argv[2],'
+            ' edits: [{ oldString: "a = 1", newString: "a = 2" }], run_tests: true });\n'
+            'console.log("OUT:" + JSON.stringify(res));\n', encoding='utf-8')
+        proc = subprocess.run([bun, str(driver), self.target], cwd=str(plugin_dir),
+                              capture_output=True, text=True, timeout=120)
+        stdout = proc.stdout
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('ACTION FUSION: test_argv PASSED', stdout)
+        self.assertIn('a = 2', open(self.target).read())
+
+    def _fake_critic(self, verdict_payload):
+        import contextlib
+        import json
+
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+
+            def read(self):
+                return self._payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        raw = json.dumps({'choices': [{'message': {
+            'content': json.dumps(verdict_payload)}}]}).encode('utf-8')
+
+        @contextlib.contextmanager
+        def _open(*args, **kwargs):
+            yield _Resp(raw)
+
+        return _open
+
+    def _run_critic(self, verdict_payload):
+        from unittest import mock
+        from harness.sandbox import run_semantic_diff_critic
+        diff = ("--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n"
+                "-print('old')\n+print('new')\n")
+        task = {'prompt': '1. Replace the old print call.', 'model': 'm'}
+        with mock.patch('urllib.request.urlopen', self._fake_critic(verdict_payload)):
+            return run_semantic_diff_critic(task, diff,
+                                            base_url='http://127.0.0.1:9/v1')
+
+    def test_critic_accepts_verbatim_quote(self):
+        out = self._run_critic({'verdict': 'fail',
+                                'issues': ['hardcoded literal'],
+                                'evidence': [{'quote': "print('new')"}]})
+        self.assertEqual(out['verdict'], 'fail')
+        self.assertNotIn('fallback_reason', out)
+
+    def test_critic_rejects_fabricated_quote(self):
+        out = self._run_critic({'verdict': 'fail',
+                                'issues': ['hardcoded literal'],
+                                'evidence': [{'quote': 'this quote is absent 12345'}]})
+        self.assertEqual(out['verdict'], 'pass')
+        self.assertEqual(out['fallback_reason'], 'unverified_evidence_quote')
+
+    def test_critic_legacy_mock_without_evidence_kept(self):
+        out = self._run_critic({'verdict': 'fail', 'issues': ['missing numbered requirement']})
+        self.assertEqual(out['verdict'], 'fail')
+        self.assertNotIn('fallback_reason', out)
+
+
+class TestH100SandboxErgonomics(unittest.TestCase):
+    def setUp(self):
+        import base64
+        import hashlib
+        import json
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = os.path.realpath(self._td.name)
+        self.base64 = base64
+        self.hashlib = hashlib
+        self.json = json
+
+    def _entry(self, text):
+        data = text.encode()
+        return {'sha256': self.hashlib.sha256(data).hexdigest(),
+                'base64': self.base64.b64encode(data).decode()}
+
+    def _run_dir(self, state, run_id):
+        run_dir = os.path.join(state, 'runs', run_id)
+        os.makedirs(run_dir)
+        return run_dir
+
+    def _write(self, path, obj):
+        with open(path, 'w') as fh:
+            self.json.dump(obj, fh)
+
+    def test_compile_task_spec_relative_paths_and_venv_symlink(self):
+        from harness.sandbox import compile_task_spec
+        os.makedirs(os.path.join(self.root, 'tests'))
+        os.makedirs(os.path.join(self.root, 'pkg'))
+        open(os.path.join(self.root, 'pkg', 'src.py'), 'w').write('x = 1\n')
+        open(os.path.join(self.root, 'tests', 'test_src.py'), 'w').write('def test_x():\n    pass\n')
+        os.makedirs(os.path.join(self.root, '.venv', 'bin'))
+        os.symlink(sys.executable, os.path.join(self.root, '.venv', 'bin', 'python3'))
+        task = compile_task_spec(directory=self.root, files=['pkg/src.py'],
+                                 prompt='fix it', persist=False)
+        self.assertEqual(task['files'], [os.path.join(self.root, 'pkg', 'src.py')])
+        self.assertEqual(task['test_argv'][0], os.path.join(self.root, '.venv', 'bin', 'python3'))
+        self.assertIn(os.path.join(self.root, 'tests', 'test_src.py'), task['test_argv'])
+        self.assertIn('-q', task['test_argv'])
+        self.assertNotEqual(task['test_argv'][0], os.path.realpath(sys.executable))
+
+    def test_revert_and_apply_run_changes_cas(self):
+        from unittest import mock
+        from harness.proxy import GuardError
+        from harness.sandbox import apply_run_changes, revert_run_changes
+        state = self.root
+        target = os.path.join(self.root, 'work.py')
+        run_dir = self._run_dir(state, 'r1')
+        self._write(os.path.join(run_dir, 'task.json'), {
+            'task_id': 't1', 'directory': self.root, 'files': [target],
+            'test_argv': ['/bin/true'], 'prompt': 'do', 'mode': 'model'})
+        self._write(os.path.join(run_dir, 'result.json'), {'status': 'blocked', 'model': 'm'})
+        v0 = {'sha256': self._entry('v0')['sha256'], 'base64': self._entry('v0')['base64']}
+        v1 = self._entry('v1')
+        self._write(os.path.join(run_dir, 'files.before.json'), {target: v0})
+        self._write(os.path.join(run_dir, 'files.latest.json'), {target: v1})
+        open(target, 'w').write('v1')
+        with mock.patch('harness.sandbox.resolve_run_target',
+                        lambda st, tg: os.path.join(str(st), 'runs', str(tg))):
+            self.assertEqual(revert_run_changes('r1', state=state)['status'], 'reverted')
+            self.assertEqual(open(target).read(), 'v0')
+            self.assertEqual(apply_run_changes('r1', state=state)['status'], 'applied')
+            self.assertEqual(open(target).read(), 'v1')
+            open(target, 'w').write('rogue')
+            with self.assertRaises(GuardError) as ctx:
+                revert_run_changes('r1', state=state)
+            self.assertEqual(str(ctx.exception), 'workspace_modified_since_run')
+
+    def _resume_fixture(self, worktree):
+        state = self.root
+        run_id = 'wt1' if worktree else 'r1'
+        run_dir = self._run_dir(state, run_id)
+        origin = os.path.join(self.root, 'src.py')
+        open(origin, 'w').write('v0')
+        if worktree:
+            wt_root = os.path.join(state, 'worktrees', run_id)
+            wt_file = os.path.join(wt_root, 'src.py')
+            os.makedirs(wt_root)
+            open(wt_file, 'w').write('v1')
+            task = {'task_id': 't1', 'directory': os.path.join(wt_root),
+                    'files': [wt_file], 'origin_files': [origin],
+                    'origin_directory': self.root, 'origin_hashes': {},
+                    'test_argv': ['/bin/true'], 'prompt': 'do', 'mode': 'model'}
+            snap_key = wt_file
+        else:
+            task = {'task_id': 't1', 'directory': self.root, 'files': [origin],
+                    'test_argv': ['/bin/true'], 'prompt': 'do', 'mode': 'model'}
+            snap_key = origin
+        self._write(os.path.join(run_dir, 'task.json'), task)
+        self._write(os.path.join(run_dir, 'result.json'),
+                    {'status': 'blocked', 'reason': 'step_limit', 'model': 'm', 'cost': None})
+        self._write(os.path.join(run_dir, 'files.before.json'),
+                    {snap_key: self._entry('v0')})
+        self._write(os.path.join(run_dir, 'files.latest.json'),
+                    {snap_key: self._entry('v1')})
+        return state, run_id, origin
+
+    def test_resume_run_preserves_v0_baseline(self):
+        from unittest import mock
+        from harness.sandbox import resume_run
+        for worktree in (False, True):
+            with self.subTest(worktree=worktree):
+                state, run_id, origin = self._resume_fixture(worktree)
+                captured = {}
+
+                def _fake_run_task(path, **kwargs):
+                    captured.update(kwargs)
+                    captured['path'] = path
+                    return {'status': 'ok', 'cost': None}
+
+                with mock.patch('harness.sandbox.resolve_run_target',
+                                lambda st, tg: os.path.join(str(st), 'runs', str(tg))), \
+                        mock.patch('harness.sandbox.settle_unsettled_run_for_operator',
+                                   lambda *a, **k: None), \
+                        mock.patch('harness.sandbox.run_task', _fake_run_task):
+                    out = resume_run(run_id, state=state)
+                self.assertEqual(out['status'], 'ok')
+                baseline = captured['_baseline_files']
+                self.assertEqual(baseline[origin]['base64'], self._entry('v0')['base64'])
+                self.assertIsNone(captured['_seed_files'])
+                manifest = self.json.loads(open(captured['path']).read())
+                self.assertEqual(manifest['strategy'], 'single')
+                self.assertFalse(manifest['auto_escalate'])
+                self.assertNotIn('candidate_models', manifest)
+                self.assertEqual(manifest['files'], [origin])
+
+    def test_resume_run_clean_mode_seeds_latest_and_prior_cost_error(self):
+        from unittest import mock
+        from harness.proxy import GuardError
+        from harness.sandbox import resume_run
+        state, run_id, origin = self._resume_fixture(False)
+        captured = {}
+
+        def _fake_run_task(path, **kwargs):
+            captured.update(kwargs)
+            return {'status': 'ok'}
+
+        with mock.patch('harness.sandbox.resolve_run_target',
+                        lambda st, tg: os.path.join(str(st), 'runs', str(tg))), \
+                mock.patch('harness.sandbox.settle_unsettled_run_for_operator',
+                           lambda *a, **k: None), \
+                mock.patch('harness.sandbox.run_task', _fake_run_task):
+            resume_run(run_id, state=state, mode_from='clean')
+        self.assertEqual(captured['_seed_files'][origin]['base64'],
+                         self._entry('v1')['base64'])
+        self.assertEqual(captured['_baseline_files'][origin]['base64'],
+                         self._entry('v0')['base64'])
+
+        def _boom(*a, **k):
+            raise RuntimeError('unsettled')
+
+        with mock.patch('harness.sandbox.resolve_run_target',
+                        lambda st, tg: os.path.join(str(st), 'runs', str(tg))), \
+                mock.patch('harness.sandbox.settle_unsettled_run_for_operator', _boom):
+            with self.assertRaises(GuardError) as ctx:
+                resume_run(run_id, state=state)
+        self.assertEqual(str(ctx.exception),
+                         'prior_cost_unknown_reconcile_before_retry')
+
+
+class TestH100ResumablePlans(unittest.TestCase):
+    def setUp(self):
+        import base64
+        import hashlib
+        import json
+        import tempfile
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = os.path.realpath(self._td.name)
+        self.state = os.path.join(self.root, 'state')
+        os.makedirs(self.state)
+        self.base64 = base64
+        self.hashlib = hashlib
+        self.json = json
+
+    def _entry(self, text):
+        data = text.encode()
+        return {'sha256': self.hashlib.sha256(data).hexdigest(),
+                'base64': self.base64.b64encode(data).decode()}
+
+    def _write(self, path, obj):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as fh:
+            self.json.dump(obj, fh)
+
+    def _node(self, task_id, files, depends_on=()):
+        node = make_task(self.root, files)
+        node['task_id'] = task_id
+        node['mode'] = 'model'
+        node['test_argv'] = [sys.executable]
+        node['depends_on'] = list(depends_on)
+        return node
+
+    def test_auto_serialize_conflicts_splits_overlapping_wave(self):
+        from harness.proxy import GuardError
+        from harness.sandbox import validate_plan
+        shared = os.path.join(self.root, 'shared.py')
+        open(shared, 'w').write('x = 1\n')
+        plan = {'plan_id': 'p1', 'directory': self.root, 'max_parallel': 2,
+                'nodes': [self._node('n0', [shared]), self._node('n1', [shared])]}
+        with self.assertRaises(GuardError) as ctx:
+            validate_plan(dict(plan))
+        self.assertEqual(str(ctx.exception),
+                         'parallel_nodes_share_editable_files')
+        out = validate_plan(dict(plan), auto_serialize_conflicts=True)
+        self.assertEqual([len(w) for w in out['waves']], [1, 1])
+        self.assertEqual(out['waves'][0][0]['task_id'], 'n0')
+        self.assertEqual(out['waves'][1][0]['task_id'], 'n1')
+
+    def test_wave_conflict_aborts_before_sibling_staged_payload(self):
+        from pathlib import Path
+        from harness.sandbox import execute_plan
+        root = Path(self.root)
+        a_file = root / 'a.py'
+        b_file = root / 'b.py'
+        a_file.write_text('a = 1\n')
+        b_file.write_text('b = 1\n')
+        artifact_dir = root / 'artifact_a'
+        artifact_dir.mkdir()
+        self._write(str(artifact_dir / 'files.before.json'),
+                    {str(a_file): self._entry('a = 0\n')})
+        self._write(str(artifact_dir / 'files.latest.json'),
+                    {str(a_file): self._entry('a = 2\n')})
+
+        def fake_runner(node):
+            if node['task_id'] == 'nodeA':
+                return {'task_id': 'nodeA', 'status': 'succeeded',
+                        'artifact': str(artifact_dir)}
+            return {'task_id': 'nodeB', 'status': 'succeeded',
+                    'artifact': {'changes.patch': None,
+                                 'after': {'b.py': 'b = 2\n'}}}
+
+        plan = {'plan_id': 'p-atom', 'directory': self.root, 'max_parallel': 2,
+                'nodes': [self._node('nodeA', [str(a_file)]),
+                          self._node('nodeB', [str(b_file)])]}
+        out = execute_plan(plan, runner=fake_runner)
+        self.assertEqual(out['status'], 'blocked')
+        self.assertEqual(out['failed_node'], 'nodeA')
+        self.assertEqual(b_file.read_text(), 'b = 1\n')
+        self.assertEqual(a_file.read_text(), 'a = 1\n')
+
+    def test_resume_reuses_prefix_settles_and_escalates(self):
+        from unittest import mock
+        from harness.proxy import GuardError as HarnessGuardError
+        from harness.sandbox import execute_plan
+        root = self.root
+        f_path = os.path.join(root, 'f.py')
+        g_path = os.path.join(root, 'g.py')
+        open(g_path, 'w').write('g = 1\n')
+        open(f_path, 'w').write('v2\n')
+
+        plan_id = 'p-resume'
+        self._write(os.path.join(self.state, 'plans', f'{plan_id}.json'), {
+            'plan_id': plan_id,
+            'status': 'blocked',
+            'waves': [
+                {'wave': 0, 'nodes': {'w0': {
+                    'status': 'succeeded',
+                    'post_hashes': {f_path: self._entry('v1\n')['sha256']}}}},
+                {'wave': 1, 'nodes': {'w1': {
+                    'status': 'succeeded',
+                    'post_hashes': {f_path: self._entry('v2\n')['sha256']}}}},
+            ],
+        })
+        old_run = os.path.join(self.state, 'runs', 'old')
+        os.makedirs(old_run)
+        self._write(os.path.join(old_run, 'result.json'),
+                    {'task_id': 'w2', 'status': 'blocked',
+                     'reason': 'step_limit', 'model': 'm', 'cost': None})
+
+        plan = {'plan_id': plan_id, 'directory': root, 'max_parallel': 2,
+                'nodes': [self._node('w0', [f_path]),
+                          self._node('w1', [f_path], depends_on=['w0']),
+                          self._node('w2', [g_path], depends_on=['w1'])]}
+        seen = []
+        settle_calls = []
+
+        def fake_runner(node):
+            seen.append(dict(node))
+            return {'task_id': node['task_id'], 'status': 'succeeded',
+                    'cost': 0.25, 'steps': 4}
+
+        def fake_settle(*args, **kwargs):
+            settle_calls.append((args, kwargs))
+
+        def fake_resolved_cost(path, data):
+            raise HarnessGuardError(
+                'prior_cost_unknown_reconcile_before_retry')
+
+        with mock.patch('harness.sandbox.resolved_cost', fake_resolved_cost), \
+                mock.patch('harness.sandbox.settle_unsettled_run_for_operator',
+                           fake_settle):
+            out = execute_plan(plan, state=self.state, resume=True,
+                               escalate_failed=True, runner=fake_runner)
+
+        self.assertEqual(out['status'], 'succeeded')
+        by_id = {r['task_id']: r for r in out['node_results']}
+        self.assertEqual(by_id['w0']['status'], 'reused_from_checkpoint')
+        self.assertEqual(by_id['w1']['status'], 'reused_from_checkpoint')
+        self.assertEqual(by_id['w2']['status'], 'succeeded')
+        self.assertEqual(len(settle_calls), 1)
+        self.assertEqual(str(settle_calls[0][0][0]), old_run)
+        self.assertEqual(settle_calls[0][1].get('verified_by'), 'execute_plan')
+        self.assertEqual(seen[0]['task_id'], 'w2')
+        self.assertEqual(seen[0]['model'],
+                         'openrouter/z-ai/glm-5.3')
+        ck = self.json.loads(open(os.path.join(
+            self.state, 'plans', f'{plan_id}.json')).read())
+        self.assertEqual(ck['status'], 'succeeded')
+        self.assertIn('total_cost', ck)
+        self.assertIn('total_steps', ck)
+
+    def test_unmocked_cli_quick_doctor_and_resume_escalate(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from harness import cli
+        from harness.routing import DEFAULT_MODEL, SMART_MODEL
+
+        src = os.path.join(self.root, 'mod.py')
+        tst = os.path.join(self.root, 'test_mod.py')
+        open(src, 'w').write('x = 1\n')
+        open(tst, 'w').write('def test_ok():\n    assert True\n')
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_q = cli.main([
+                'quick', '-d', self.root, '-f', 'mod.py', '-r', 'test_mod.py',
+                '-t', 'test_mod.py', '-p', 'Set x = 2', '--check',
+                '--state-dir', self.state,
+            ])
+        self.assertEqual(rc_q, 0)
+        compiled = self.json.loads(buf.getvalue())
+        self.assertEqual(compiled['model'], DEFAULT_MODEL)
+        self.assertEqual(compiled['max_steps'], 18)
+
+        buf_doc = io.StringIO()
+        with contextlib.redirect_stdout(buf_doc):
+            rc_d = cli.main(['doctor', '--state-dir', self.state, '--json'])
+        self.assertEqual(rc_d, 0)
+        doc = self.json.loads(buf_doc.getvalue())
+        self.assertIn('rolling_slo', doc)
+
+        run_id = 'a' * 32
+        rdir = os.path.join(self.state, 'runs', run_id)
+        os.makedirs(rdir)
+        self._write(os.path.join(rdir, 'task.json'), compiled)
+        self._write(os.path.join(rdir, 'result.json'), {
+            'task_id': compiled['task_id'], 'status': 'blocked',
+            'reason': 'step_limit', 'model': DEFAULT_MODEL, 'cost': 0.01,
+            'started_at': 100.0,
+        })
+        self._write(os.path.join(rdir, 'files.before.json'),
+                    {src: self._entry('x = 1\n')})
+        self._write(os.path.join(rdir, 'files.latest.json'),
+                    {src: self._entry('x = 1\n')})
+
+        captured_manifest = {}
+
+        def fake_run_task(manifest_path, **kwargs):
+            captured_manifest.update(self.json.loads(open(manifest_path).read()))
+            return {'status': 'validation_passed_review_required', 'cost': 0.05}
+
+        buf_res = io.StringIO()
+        with mock.patch('harness.sandbox.run_task', side_effect=fake_run_task), \
+                contextlib.redirect_stdout(buf_res):
+            rc_r = cli.main([
+                'resume', run_id, '--state-dir', self.state,
+                '--escalate', '--note', 'Finish edge case',
+            ])
+        self.assertEqual(rc_r, 0)
+        self.assertEqual(captured_manifest['model'], SMART_MODEL)
+        self.assertGreaterEqual(captured_manifest['max_steps'], 28)
+        self.assertGreaterEqual(captured_manifest['max_cost_usd'], 0.50)
+        self.assertIn('Finish edge case', captured_manifest['prompt'])
+
+
 if __name__ == '__main__':
     unittest.main()

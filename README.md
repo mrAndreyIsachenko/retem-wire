@@ -432,7 +432,7 @@ $ harness herdr status --state-dir state/                # Herdr multiplexer das
 $ pytest -q tests/test_harness.py                   # contract suite
 ```
 
-## Capabilities H-15 .. H-98
+## Capabilities H-15 .. H-99
 
 | ID | Capability | Module |
 | --- | --- | --- |
@@ -505,6 +505,7 @@ $ pytest -q tests/test_harness.py                   # contract suite
 | **H-96** | Execution-grounded assertion diagnostics (`_capture_assertion_locals`, `extract_runtime_assertion_locals` via targeted `pytest -vv --showlocals`) for `micro_repair` | `guards.py`, `sandbox.py` |
 | **H-97** | Pre-finish anti-reward-hacking diff audit (`audit_patch_for_reward_hacking`) and optional single-shot LLM semantic diff critic (`run_semantic_diff_critic`) | `guards.py`, `sandbox.py` |
 | **H-98** | Zero-overhead macOS Seatbelt OS kernel sandboxing (`is_seatbelt_available`, `build_seatbelt_profile`, `wrap_argv_with_seatbelt`, `os_sandbox` modes via `/usr/bin/sandbox-exec`) | `sandbox.py` |
+| **H-99** | SoL-Pi efficiency & evidence upgrades: causal-suffix KV-cache breakeven gate (`compute_kv_cache_breakeven_turns`), lossless `obs_<sha256>.txt` observation archiving after egress policy check (`archive_tool_observation`), V1+V2 OpenCode `run_tests` Action Fusion (`render_guard_plugin`), compaction `tools`-prefix cache restore, and verbatim-quote diff-critic verification | `guards.py`, `proxy.py`, `sandbox.py`, `finops.py`, `routing.py` |
 
 ## Quickstart
 

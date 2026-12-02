@@ -994,21 +994,31 @@ def parse_worker_log_steps(run_dir, limit: int = 30) -> list[dict]:
     return steps[-max(0, int(limit)):]
 
 
-def herdr_run_action(action: str, run_id: str, *, state_dir, model: str | None = None) -> dict:
-    """Dashboard-driven run actions: retry, escalate, abort."""
+def herdr_run_action(
+    action: str, run_id: str, *, state_dir, model: str | None = None, force: bool = False
+) -> dict:
+    """Dashboard-driven run actions: retry, escalate, abort, revert, apply-patch."""
     import signal
 
-    state_path = Path(state_dir)
-    run_dir = state_path / "runs" / str(run_id)
     action = str(action).lower()
+    state_path = Path(state_dir)
+    run_id_s = str(run_id)
+    runs_root = (state_path / "runs").resolve()
+    if (
+        not run_id_s
+        or "/" in run_id_s
+        or "\\" in run_id_s
+        or run_id_s in (".", "..")
+    ):
+        return {"status": "error", "action": action, "reason": "run_outside_journal"}
+    run_dir = state_path / "runs" / run_id_s
+    if run_dir.resolve().parent != runs_root:
+        return {"status": "error", "action": action, "reason": "run_outside_journal"}
 
-    def _launch(manifest: Path, name: str) -> None:
-        inner = [sys.executable, "-m", "harness.cli", "run", str(manifest), "--state-dir", str(state_path)]
+    def _launch(argv: list, name: str) -> None:
         hc = shutil.which("hc")
         if hc:
-            argv = [hc, "run", "--bg", "--name", name, "--"] + inner
-        else:
-            argv = inner
+            argv = [hc, "run", "--bg", "--name", name, "--"] + argv
         subprocess.Popen(argv, start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -1020,6 +1030,7 @@ def herdr_run_action(action: str, run_id: str, *, state_dir, model: str | None =
             task = json.loads(task_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             return {"status": "error", "action": action, "reason": "unreadable task.json: %s" % exc}
+        resolved_model = None
         if action == "escalate":
             from harness.routing import select_escalated_model
 
@@ -1034,13 +1045,23 @@ def herdr_run_action(action: str, run_id: str, *, state_dir, model: str | None =
                 )
                 or fallback
             )
+            resolved_model = task["model"]
             manifest_path = run_dir / "escalate.manifest.json"
             name = "escalate-%s" % (task.get("task_id") or run_id)
         else:
             manifest_path = run_dir / "retry.manifest.json"
             name = "retry-%s" % (task.get("task_id") or run_id)
+            resolved_model = model
         manifest_path.write_text(json.dumps(task, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        _launch(manifest_path, name)
+        inner = [
+            sys.executable, "-m", "harness.cli", "resume", run_id_s,
+            "--state-dir", str(state_path),
+        ]
+        if action == "escalate":
+            inner.append("--escalate")
+        if model or action == "escalate":
+            inner.extend(["--model", resolved_model])
+        _launch(inner, name)
         return {
             "status": "ok",
             "action": action,
@@ -1048,6 +1069,23 @@ def herdr_run_action(action: str, run_id: str, *, state_dir, model: str | None =
             "manifest": str(manifest_path),
             "model": task.get("model"),
         }
+
+    if action in ("revert", "apply-patch"):
+        from harness.proxy import GuardError
+        from harness.sandbox import apply_run_changes, revert_run_changes
+
+        try:
+            if action == "revert":
+                out = revert_run_changes(run_id_s, state=state_path, force=bool(force))
+            else:
+                out = apply_run_changes(run_id_s, state=state_path, force=bool(force))
+        except (GuardError, OSError, ValueError) as exc:
+            return {
+                "status": "error",
+                "action": action,
+                "reason": str(exc) if isinstance(exc, GuardError) else "%s: %s" % (type(exc).__name__, exc),
+            }
+        return {"status": "ok", "action": action, "run_id": str(run_id), **out}
 
     if action == "abort":
         res_path = run_dir / "result.json"
