@@ -1561,7 +1561,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     tui_cmd = subparsers.add_parser(
         'tui',
-        help='Interactive Tenet-style cockpit for runs, diffs, escalation, and provider latency.',
+        help='Interactive TUI cockpit for runs, diffs, escalation, and provider latency.',
     )
     tui_cmd.add_argument('--state-dir', default=default_state_dir)
     tui_cmd.add_argument('--days', type=int, default=3)

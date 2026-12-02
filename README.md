@@ -1,13 +1,14 @@
-# Agent Harness — Zero-Dependency L7 Guard Proxy & FinOps Sandbox for Coding Agents
+# retem-wire — Zero-Dependency L7 Guard Proxy & Agent Harness for Coding Agents
 
-[![CI](https://github.com/mrAndreyIsachenko/agent-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/mrAndreyIsachenko/agent-harness/actions/workflows/ci.yml)
+[![CI](https://github.com/mrAndreyIsachenko/retem-wire/actions/workflows/ci.yml/badge.svg)](https://github.com/mrAndreyIsachenko/retem-wire/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/retem-wire.svg)](https://pypi.org/project/retem-wire/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
 
 **Stop paying OpenRouter 3× for cold KV-caches, runaway tool-call loops, and slow-drip providers.**
 
-`agent-harness` (`opencode-harness`) is a **pure-Python (`0` dependencies)** local L7 MITM proxy and transactional worker supervisor that sits between **any** coding agent (**OpenCode, Cline, Roo Code, Aider, Codex CLI, Continue**) and OpenRouter / vLLM / llama.cpp.
+`retem-wire` (CLI: `retem` / `harness`, from Latin *rētem* — *the net / wire*) is a **pure-Python (`0` dependencies)** local L7 guard proxy, transactional worktree sandbox, and FinOps control plane that sits between **any** coding agent (**OpenCode, Cline, Roo Code, Aider, Codex CLI, Continue**) and OpenRouter / vLLM / llama.cpp.
 
 Battle-tested across **3,300+ real supervised coding runs**.
 
@@ -24,12 +25,13 @@ Battle-tested across **3,300+ real supervised coding runs**.
 
 ## 10-Second Quickstart (Drop-In Proxy for Any Agent)
 
-Requires Python 3.10+ (`0` third-party packages — starts in `0.2s` via `uvx`):
+Requires Python 3.10+ (`0` third-party packages — starts in `<100ms` via `uvx`):
 
 ```bash
 # Start local L7 Guard & FinOps Proxy on port 8787
 export OPENROUTER_API_KEY="sk-or-v1-..."
-uvx --from git+https://github.com/mrAndreyIsachenko/agent-harness harness serve --port 8787 --enforce-egress-guard
+uvx --from retem-wire retem serve --port 8787 --enforce-egress-guard
+# (or directly from GitHub before PyPI sync: uvx --from git+https://github.com/mrAndreyIsachenko/retem-wire retem serve --port 8787)
 ```
 
 Point **any** OpenAI-compatible coding agent (`OpenCode`, `Aider`, `Cline`, `Roo Code`, `Codex CLI`) at `http://127.0.0.1:8787`:
@@ -45,7 +47,7 @@ Every `/chat/completions` and `/responses` turn now gets automatic **sticky KV-c
 
 ## Real Production Telemetry (`3,328` Supervised Runs)
 
-Run `harness` (interactive TUI cockpit) or `harness tui --non-interactive` at any time:
+Run `retem` (or `harness`) for the interactive TUI cockpit, or `retem tui --non-interactive` in scripts:
 
 ```text
 Harness Control Plane  |  Canary: ok  |  SLO: healthy (Pass 82% · Clean@1 74%)
@@ -74,70 +76,76 @@ Harness Control Plane  |  Canary: ok  |  SLO: healthy (Pass 82% · Clean@1 74%)
 ```mermaid
 flowchart LR
     Agent["Coding Agent CLI\n(OpenCode / Aider / Cline / Codex)"] -->|"POST /chat/completions"| Proxy
-    subgraph Proxy["Local L7 Guard Proxy (harness.proxy — 0 deps)"]
+    subgraph Proxy["Local L7 Guard Proxy (retem-wire — 0 deps)"]
         G1["AST · Dict-Key · Conflict · SQL Preflight\n+ Secret/PHI Egress Blocker"] --> G2
         G2["Loop & Stale-Read Compactor\n(duplicate tool calls + context trimming)"] --> G3
         G3["Sticky KV-Cache Router & Circuit Breaker\n(20s TTFT + <8 tok/s demotion + Adaptive CoT)"]
     end
     Proxy -->|"Pinned healthy provider"| OR["OpenRouter / vLLM / llama.cpp"]
     Proxy -.->|"OTLP spans"| OTel["Arize Phoenix / Local Trace Tree"]
-    Proxy -.->|"SQLite WAL ledger"| Doc["harness doctor / stats / export-dataset"]
+    Proxy -.->|"SQLite WAL ledger"| Doc["retem doctor / stats / export-dataset"]
 ```
 
 ---
 
 ## Mode 2: Transactional Sandboxed Worker CLI (`OpenCode`)
 
-When paired with `opencode`, `harness` acts as a full transactional batch supervisor with `flock` path locking, isolated `git worktree` execution, macOS Seatbelt test sandboxing, cross-family diff critic, and pre-dispatch FinOps settlement:
+When paired with `opencode`, `retem` (also aliased as `harness`) acts as a full transactional batch supervisor with `flock` path locking, isolated `git worktree` execution, macOS Seatbelt test sandboxing, cross-family diff critic, and pre-dispatch FinOps settlement:
 
 ```bash
-# Install locally for development or CLI supervision
-uv tool install git+https://github.com/mrAndreyIsachenko/agent-harness
+# Install globally
+pip install retem-wire
 
 # 1. Run a scoped coding task with automatic pytest verification (no JSON needed)
-harness quick -d ./my-repo \
+retem quick -d ./my-repo \
   -f src/parser.py \
   -r tests/test_parser.py \
   -t tests/test_parser.py \
   -p "Support trailing commas in parse_Mapping() without breaking existing edge cases." \
   --worktree
 
-# 2. Inspect latest run, view unified diff, or revert cleanly via SHA-256 CAS snapshots
-harness inspect @latest
-harness diff @latest
-harness revert @latest
+# 2. Inspect latest run, view colorized diff, or revert cleanly via SHA-256 CAS snapshots
+retem inspect @latest
+retem diff @latest
+retem revert @latest
 
 # 3. Resume a blocked task on the smart tier with failure digest handoff
-harness resume @last-failed --escalate
+retem resume @last-failed --escalate
 
-# 4. Launch interactive Tenet-style TUI cockpit (or export self-contained HTML report)
-harness                        # auto-opens interactive cockpit in a TTY (`[1..8]`, `[d]` diff, `[e]` escalate)
-harness doctor --report-html harness_report.html
+# 4. Launch interactive TUI cockpit (or export self-contained HTML report)
+retem                          # auto-opens interactive cockpit in a TTY (`[1..8]`, `[d]` diff, `[e]` escalate)
+retem doctor --report-html retem_report.html
 
-# 5. Export clean SFT / DPO / GRPO trajectories from your own coding runs
-harness export-dataset --state-dir ~/.local/share/agent-harness/state --mode dpo --clean-only -o dpo.jsonl
+# 5. Export clean SFT / DPO / GRPO trajectories & contrastive probes back into tenet-lab
+retem export-dataset --state-dir ~/.local/share/agent-harness/state --mode dpo --clean-only -o dpo.jsonl
 ```
 
 ---
 
-## Feature Highlights
+## Companion Ecosystem (`RETEM · EDERE · TENET · EREME · METER`)
 
-| Capability | What It Does |
-| :--- | :--- |
-| **Sticky KV-Cache + Slow-Drip Breaker** | Pins the first fast `HTTP 200` provider per model; demotes `429`/`5xx`, `>20s` TTFT, and `<8 tok/s` zombie streams while letting active `45 tok/s` code writes run up to `240s`. |
-| **Polyglot AST & Egress Guards** | Catches Python `SyntaxError`, duplicate dict keys, dropped top-level symbols, merge markers, non-readonly SQL, and accidental API-key/PHI leaks before the next turn fires. |
-| **Transactional Worktrees & CAS Revert** | Isolates concurrent multi-agent waves in `.worktrees/`, preserves `.venv` symlinks, and snapshots exact pre/post SHA-256 bytes for lossless `harness revert`. |
-| **Zero-Dep OTel & Dataset Exporter** | Built-in OTLP JSON/Protobuf exporter for Arize Phoenix (`harness trace`) plus one-command `SFT` / `DPO` / `GRPO` trajectory export from real coding sessions. |
+```text
+R E T E M
+E D E R E
+T E N E T
+E R E M E
+M E T E R
+```
+
+- **[tenet-lab](https://github.com/mrAndreyIsachenko/tenet-lab)** (`tenet`) — **Weights:** training-free subspace weight surgery, LoRA export & quantization foundry (`3B–125B`). Serve local `Tenet` checkpoints behind `retem serve --upstream-mode vllm`, and feed `retem export-dataset` DPO/probe runs back into `tenet-lab`.
+- **[retem-wire](https://github.com/mrAndreyIsachenko/retem-wire)** (`retem` / `harness`) — **Wire:** zero-dep L7 guard proxy, worktree sandbox & FinOps control plane for coding agents.
+- **[meter-scan](https://github.com/mrAndreyIsachenko/meter-scan)** (`meter`) — **Web:** Lighthouse-style agent readiness scanner for the external web.
+- **[ereme-box](https://github.com/mrAndreyIsachenko/ereme-box)** (`ereme`) & **[edere-eval](https://github.com/mrAndreyIsachenko/edere-eval)** (`edere`) — **Sandbox & Patch Evaluation** primitives.
 
 ---
 
 ## Deep-Dive Documentation & Development
 
 - Full subsystem reference (`H-1` through `H-100` internals, wire schemas, replay simulator, GPU pod supervisor): **[docs/architecture.md](./docs/architecture.md)**
-- Run the 495-test suite locally:
+- Run the test suite locally:
   ```bash
-  git clone https://github.com/mrAndreyIsachenko/agent-harness.git
-  cd agent-harness
+  git clone https://github.com/mrAndreyIsachenko/retem-wire.git
+  cd retem-wire
   uv venv && uv pip install -e ".[dev]"
   HARNESS_OS_SANDBOX=off .venv/bin/pytest -q
   ```
