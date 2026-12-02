@@ -6469,7 +6469,7 @@ def execute_plan(raw_plan, *, runner=execute, state=None, resume=False,
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] in ('quick', 'resume', 'revert', 'diff',
-                                              'doctor', 'provenance'):
+                                              'doctor', 'provenance', 'tui'):
         from .cli import main as cli_main
         return cli_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)

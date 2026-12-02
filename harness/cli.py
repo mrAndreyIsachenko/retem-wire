@@ -614,6 +614,7 @@ def _run_reconcile(args: argparse.Namespace) -> int:
 def _run_diff(args: argparse.Namespace) -> int:
     from harness.proxy import GuardError
     from harness.sandbox import apply_run_changes, resolve_run_target
+    from harness.tui import render_color_diff
 
     if args.apply:
         try:
@@ -624,12 +625,20 @@ def _run_diff(args: argparse.Namespace) -> int:
         print(json.dumps(res, indent=2, sort_keys=True, default=str))
         return 0
     run_dir = resolve_run_target(args.state_dir, args.target)
-    print((run_dir / "changes.patch").read_text(encoding="utf-8"))
+    patch_path = run_dir / "changes.patch"
+    patch_txt = patch_path.read_text(encoding="utf-8") if patch_path.is_file() else ""
+    render_color_diff(patch_txt)
     return 0
 
 
 def _run_doctor(args: argparse.Namespace) -> int:
     from harness.report import format_doctor_markdown, run_doctor
+    from harness.tui import (
+        collect_recent_runs,
+        effective_interactive,
+        render_cockpit_tables,
+        render_harness_report_html,
+    )
 
     data = run_doctor(
         state_dir=args.state_dir,
@@ -637,12 +646,66 @@ def _run_doctor(args: argparse.Namespace) -> int:
         fix_unsettled=bool(args.fix_unsettled),
         prune_worktrees=bool(args.prune_worktrees),
     )
+    if getattr(args, "report_html", None):
+        recent = collect_recent_runs(args.state_dir, limit=12)
+        Path(args.report_html).write_text(
+            render_harness_report_html(data, recent),
+            encoding="utf-8",
+        )
     if args.json:
         print(json.dumps(data, indent=2, sort_keys=True, default=str))
+    elif effective_interactive(
+        non_interactive=bool(getattr(args, "non_interactive", False)),
+        yes=bool(getattr(args, "yes", False)),
+        json_output=bool(args.json),
+    ):
+        recent = collect_recent_runs(args.state_dir, limit=8)
+        render_cockpit_tables(data, recent)
     else:
-        from harness.report import format_doctor_markdown
-
         print(format_doctor_markdown(data))
+    return 0
+
+
+def _run_tui(args: argparse.Namespace) -> int:
+    from harness.report import run_doctor
+    from harness.tui import (
+        collect_recent_runs,
+        effective_interactive,
+        render_cockpit_tables,
+        render_harness_report_html,
+        run_interactive_cockpit,
+    )
+
+    if args.json:
+        doc = run_doctor(state_dir=args.state_dir, days=args.days)
+        runs = collect_recent_runs(args.state_dir, limit=args.limit)
+        if args.report_html:
+            Path(args.report_html).write_text(
+                render_harness_report_html(doc, runs),
+                encoding="utf-8",
+            )
+        print(json.dumps({"doctor": doc, "recent_runs": runs}, indent=2, sort_keys=True, default=str))
+        return 0
+    if not effective_interactive(
+        non_interactive=bool(args.non_interactive),
+        yes=bool(args.yes),
+        json_output=bool(args.json),
+    ):
+        doc = run_doctor(state_dir=args.state_dir, days=args.days)
+        runs = collect_recent_runs(args.state_dir, limit=args.limit)
+        if args.report_html:
+            Path(args.report_html).write_text(
+                render_harness_report_html(doc, runs),
+                encoding="utf-8",
+            )
+        render_cockpit_tables(doc, runs)
+        return 0
+    run_interactive_cockpit(
+        args.state_dir,
+        days=args.days,
+        limit=args.limit,
+        report_html_path=args.report_html,
+    )
     return 0
 
 
@@ -1436,6 +1499,9 @@ def _build_parser() -> argparse.ArgumentParser:
     quick_cmd.add_argument('--worktree', action='store_true', help='run in an isolated git worktree')
     quick_cmd.add_argument('--escalate', action='store_true', help='use the escalated teacher model')
     quick_cmd.add_argument('--check', '--dry-run', dest='check', action='store_true', help='print the compiled manifest without running')
+    quick_cmd.add_argument('--yes', '-y', action='store_true', help='run non-interactively without confirmation prompts')
+    quick_cmd.add_argument('--non-interactive', action='store_true', help='disable interactive TUI output')
+    quick_cmd.add_argument('--json', action='store_true', help='emit strict JSON output')
     quick_cmd.add_argument('--state-dir', default=None, help='state directory override')
     quick_cmd.set_defaults(handler=_run_quick)
 
@@ -1449,6 +1515,9 @@ def _build_parser() -> argparse.ArgumentParser:
     resume_cmd.add_argument('--extra-timeout', type=int, default=0)
     resume_cmd.add_argument('--note', default='')
     resume_cmd.add_argument('--force', action='store_true')
+    resume_cmd.add_argument('--yes', '-y', action='store_true', help='run non-interactively')
+    resume_cmd.add_argument('--non-interactive', action='store_true', help='disable interactive TUI output')
+    resume_cmd.add_argument('--json', action='store_true', help='emit strict JSON output')
     resume_cmd.add_argument('--upstream-url', default=None)
     resume_cmd.set_defaults(handler=_run_resume)
 
@@ -1484,8 +1553,24 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor_cmd.add_argument('--days', type=int, default=3)
     doctor_cmd.add_argument('--fix-unsettled', action='store_true')
     doctor_cmd.add_argument('--prune-worktrees', action='store_true')
+    doctor_cmd.add_argument('--report-html', default=None, help='optional path to write HTML telemetry report')
+    doctor_cmd.add_argument('--yes', '-y', action='store_true')
+    doctor_cmd.add_argument('--non-interactive', action='store_true')
     doctor_cmd.add_argument('--json', action='store_true')
     doctor_cmd.set_defaults(handler=_run_doctor)
+
+    tui_cmd = subparsers.add_parser(
+        'tui',
+        help='Interactive Tenet-style cockpit for runs, diffs, escalation, and provider latency.',
+    )
+    tui_cmd.add_argument('--state-dir', default=default_state_dir)
+    tui_cmd.add_argument('--days', type=int, default=3)
+    tui_cmd.add_argument('--limit', type=int, default=8)
+    tui_cmd.add_argument('--report-html', default=None, help='optional path to write HTML report')
+    tui_cmd.add_argument('--yes', '-y', action='store_true')
+    tui_cmd.add_argument('--non-interactive', action='store_true')
+    tui_cmd.add_argument('--json', action='store_true')
+    tui_cmd.set_defaults(handler=_run_tui)
 
     provenance_cmd = subparsers.add_parser('provenance', help='Show provenance for a run or plan.')
     provenance_cmd.add_argument('target', nargs='?', default='@latest')
@@ -1499,8 +1584,13 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Entry point for the ``harness`` CLI; returns a process exit code."""
+    from harness.tui import effective_interactive
+
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    if not effective_argv and effective_interactive():
+        effective_argv = ["tui"]
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(effective_argv)
     handler = getattr(args, "handler", None)
     if handler is None:
         parser.print_help(sys.stderr)

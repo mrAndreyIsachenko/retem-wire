@@ -45,15 +45,23 @@ Every `/chat/completions` and `/responses` turn now gets automatic **sticky KV-c
 
 ## Real Production Telemetry (`3,328` Supervised Runs)
 
-Measured live via `harness doctor` across real repository tasks:
+Run `harness` (interactive TUI cockpit) or `harness tui --non-interactive` at any time:
 
-| Model | OpenRouter Provider | Calls | p50 | p90 | p99 | Slow (`>=60s`) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| `deepseek/deepseek-v4.1-flash-1017` | **CoreWeave** | 181 | **3.58s** | **12.82s** | **32.28s** | **0** |
-| `deepseek/deepseek-v4.1-flash-1017` | **Morph** | 294 | **4.22s** | **16.76s** | **51.25s** | 2 |
-| `deepseek/deepseek-v4.1-flash-1017` | **Krea** | 39 | **4.40s** | **11.01s** | **36.45s** | **0** |
-| `z-ai/glm-5.3-flash` | Z.AI | 249 | 10.76s | 68.75s | 145.69s | 27 |
-| `z-ai/glm-5.3-flash` | SiliconFlow | 44 | 8.53s | 98.61s | 159.32s | 10 |
+```text
+Harness Control Plane  |  Canary: ok  |  SLO: healthy (Pass 82% · Clean@1 74%)
+
+  OpenRouter Provider Latency
+╭───────────────────────────────────┬────────────────┬───────┬────────┬────────┬─────────╮
+│ Model                             │ Provider       │ Calls │    p50 │    p90 │     p99 │
+├───────────────────────────────────┼────────────────┼───────┼────────┼────────┼─────────┤
+│ deepseek/deepseek-v4.1-flash-1017 │ CoreWeave      │   188 │  3.59s │ 12.82s │  32.28s │
+│ deepseek/deepseek-v4.1-flash-1017 │ Krea           │    49 │  5.02s │ 11.01s │  36.45s │
+│ deepseek/deepseek-v4.1-flash-1017 │ Morph          │   517 │  4.53s │ 16.77s │  51.25s │
+│ z-ai/glm-5.3-flash                │ Z.AI           │   500 │ 11.66s │ 59.19s │ 150.53s │
+│ z-ai/glm-5.3-flash                │ SiliconFlow    │    76 │  9.25s │ 61.66s │ 150.08s │
+╰───────────────────────────────────┴────────────────┴───────┴────────┴────────┴─────────╯
+[1..8] select run  [d] diff  [e] escalate (GLM-5.3)  [a] apply patch  [x] revert  [h] html report  [q] quit
+```
 
 ### Two-Tier Cascade Economics (`DeepSeek Flash` → `GLM-5.3`)
 - **Tier 1 (`deepseek/deepseek-v4.1-flash-1017`, \$0.02 / \$0.20 per 1M):** Closes routine implementation & test batches in `~75s` for **~\$0.01–\$0.02/task**.
@@ -102,8 +110,9 @@ harness revert @latest
 # 3. Resume a blocked task on the smart tier with failure digest handoff
 harness resume @last-failed --escalate
 
-# 4. Check rolling SLOs, provider p50/p90 latency, and unsettled ledgers
-harness doctor
+# 4. Launch interactive Tenet-style TUI cockpit (or export self-contained HTML report)
+harness                        # auto-opens interactive cockpit in a TTY (`[1..8]`, `[d]` diff, `[e]` escalate)
+harness doctor --report-html harness_report.html
 
 # 5. Export clean SFT / DPO / GRPO trajectories from your own coding runs
 harness export-dataset --state-dir ~/.local/share/agent-harness/state --mode dpo --clean-only -o dpo.jsonl
