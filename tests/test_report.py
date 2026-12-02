@@ -479,14 +479,14 @@ class ProjectIdentityTest(unittest.TestCase):
         self.base = Path(self._tmp.name)
 
     def test_resolve_project_identity_mappings(self) -> None:
-        # analytics-gitops worktrees share one project id
+        # platform-gitops worktrees share one canonical org/gitops project id
         pid, subs = report.resolve_project_identity(
-            "/work/medvidi/worktrees/gitops-abc/ai/serving")
-        self.assertEqual(pid, "medvidi/analytics-gitops")
+            "/work/acme/worktrees/gitops-abc/ai/serving")
+        self.assertEqual(pid, "acme/gitops")
         self.assertIn("ai/serving", subs)
         pid2, subs2 = report.resolve_project_identity(
-            "/work/medvidi/analytics-gitops", files=["ai/local_copilot/x.py"])
-        self.assertEqual(pid2, "medvidi/analytics-gitops")
+            "/work/acme/platform-gitops", files=["ai/local_copilot/x.py"])
+        self.assertEqual(pid2, "acme/gitops")
         self.assertIn("ai/local_copilot", subs2)
         # Small Model Lab
         pid3, subs3 = report.resolve_project_identity(
@@ -496,7 +496,7 @@ class ProjectIdentityTest(unittest.TestCase):
         # Symlinked Harness worktree resolves to personal/harness
         real = self.base / "Harness"
         (real / "harness").mkdir(parents=True)
-        link = self.base / "work" / "medvidi" / "Harness"
+        link = self.base / "work" / "acme" / "Harness"
         link.parent.mkdir(parents=True)
         link.symlink_to(real)
         pid4, subs4 = report.resolve_project_identity(str(link / "harness"),
@@ -508,8 +508,8 @@ class ProjectIdentityTest(unittest.TestCase):
         from harness.sandbox import resolve_project_identity  # noqa: F401
         state_dir = self.base / "state"
         state_dir.mkdir()
-        dir_a = "/work/medvidi/worktrees/gitops-a"
-        dir_b = "/work/medvidi/worktrees/gitops-b"
+        dir_a = "/work/acme/worktrees/gitops-a"
+        dir_b = "/work/acme/worktrees/gitops-b"
 
         def lesson(directory, sig, files):
             record_repair_lesson(
@@ -529,7 +529,7 @@ class ProjectIdentityTest(unittest.TestCase):
         self.assertNotIn("ValueError: copilot", text)
         self.assertNotIn("TypeError: airflow", text)
 
-        # medvidi lessons never leak into other projects.
+        # acme lessons never leak into other projects.
         sml_dir = self.base / "Small Model Lab"
         sml_dir.mkdir()
         self.assertEqual(
@@ -544,13 +544,13 @@ class ProjectIdentityTest(unittest.TestCase):
             {"task_id": "t1", "status": "blocked", "reason": "step_limit"}),
             encoding="utf-8")
         (run_dir / "task.json").write_text(json.dumps(
-            {"task_id": "t1", "directory": "/work/medvidi/analytics-gitops"}),
+            {"task_id": "t1", "directory": "/work/acme/platform-gitops"}),
             encoding="utf-8")
 
         # Fewer than min_occurrences runs for the queried project: no hint,
         # and never a fallback to unrelated workspace runs.
         self.assertEqual(report.build_repo_memory_hint(
-            state_dir, directory="/work/medvidi/analytics-gitops",
+            state_dir, directory="/work/acme/platform-gitops",
             min_occurrences=2), "")
 
         # A second run for the same project produces the hint.
@@ -560,10 +560,10 @@ class ProjectIdentityTest(unittest.TestCase):
             {"task_id": "t2", "status": "blocked", "reason": "step_limit"}),
             encoding="utf-8")
         (run_dir2 / "task.json").write_text(json.dumps(
-            {"task_id": "t2", "directory": "/work/medvidi/worktrees/gitops-x"}),
+            {"task_id": "t2", "directory": "/work/acme/worktrees/gitops-x"}),
             encoding="utf-8")
         hint = report.build_repo_memory_hint(
-            state_dir, directory="/work/medvidi/analytics-gitops",
+            state_dir, directory="/work/acme/platform-gitops",
             min_occurrences=2)
         self.assertIn("step_limit", hint)
 

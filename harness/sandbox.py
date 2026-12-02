@@ -108,7 +108,13 @@ REPAIRABLE_SALVAGE_REASONS = frozenset({
     'step_limit',
 })
 
-CLI = os.environ.get("HARNESS_CLI") or os.environ.get("OPENCODE_CLI") or "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
+CLI = (
+    os.environ.get("HARNESS_CLI")
+    or os.environ.get("OPENCODE_CLI")
+    or shutil.which("opencode-cli")
+    or shutil.which("opencode")
+    or "/Applications/OpenCode.app/Contents/Resources/opencode-cli"
+)
 # The durable journal stays next to the launcher facade when loaded via opencode_guard;
 # otherwise use finops.STATE (which honors HARNESS_STATE_DIR).
 _OG_FILE = getattr(sys.modules.get('opencode_guard'), '__file__', None)
@@ -3430,22 +3436,50 @@ def _lesson_error_signature(failed_test_log: str) -> str:
     return ''
 
 
+def load_user_projects_config() -> dict:
+    """Load optional local workspace mapping from ``~/.config/agent-harness/projects.json``."""
+    explicit = os.environ.get('HARNESS_PROJECTS_CONFIG')
+    if not explicit and os.environ.get('PYTEST_CURRENT_TEST'):
+        return {}
+    cfg_path = Path(explicit).expanduser() if explicit else (
+        Path.home() / '.config' / 'agent-harness' / 'projects.json')
+    if not cfg_path.is_file():
+        return {}
+    try:
+        data = json.loads(cfg_path.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _norm_lesson_path(value) -> str:
     text = str(value or '').strip()
     if not text:
         return ''
     # Normalize ephemeral worktree paths back to the canonical repo root:
     # /repo/.worktrees/<branch>[/sub] -> /repo[/sub]
+    # /org/worktrees/<prefix>-<slug>[/sub] -> /org/<matched-sibling-repo>[/sub]
     for marker in ('/.tools/opencode-guard-state/worktrees/', '/.worktrees/', '/worktrees/'):
         if marker in text:
             head, _, tail = text.partition(marker)
             wt_name, sep, rest = tail.partition('/')
-            if wt_name.startswith('gitops-') and (Path(head) / 'analytics-gitops').exists():
-                repo_root = head.rstrip('/') + '/analytics-gitops'
-            elif wt_name.startswith(('airflow-', 'wt-')) and (Path(head) / 'analytics-airflow-app').exists():
-                repo_root = head.rstrip('/') + '/analytics-airflow-app'
-            else:
-                repo_root = head.rstrip('/')
+            repo_root = head.rstrip('/')
+            if marker == '/worktrees/' and '-' in wt_name:
+                prefix = wt_name.split('-', 1)[0].lower()
+                head_path = Path(head) if head else None
+                matched_sibling = None
+                if head_path is not None and head_path.is_dir():
+                    try:
+                        for cand in sorted(head_path.iterdir()):
+                            cname = cand.name.lower()
+                            if cand.is_dir() and cname != 'worktrees' and (
+                                    cname == prefix or cname.endswith('-' + prefix)
+                                    or f'-{prefix}-' in cname or cname.startswith(prefix + '-')):
+                                matched_sibling = str(cand)
+                                break
+                    except OSError:
+                        matched_sibling = None
+                repo_root = matched_sibling or (f"{head.rstrip('/')}/{prefix}" if head else prefix)
             text = (repo_root + '/' + rest) if sep else (repo_root or '/')
             if not text:
                 text = '/'
@@ -3456,10 +3490,10 @@ def _norm_lesson_path(value) -> str:
         return text
 
 
-_SUBPROJECT_TOP2_ROOTS = frozenset({'ai', 'airflow', 'tools', 'scripts', 'dbt'})
-_SUBPROJECT_TOP1_ROOTS = frozenset({'sml', 'harness', 'tests', 'tenet'})
-_SUBPROJECT_STRIP_ROOTS = ('sml', 'harness', 'tenet', 'ai', 'airflow', 'dbt', 'tools', 'scripts', 'tests')
-_MONOREPO_PROJECTS = frozenset({'medvidi/analytics-gitops', 'medvidi/analytics-airflow-app'})
+_SUBPROJECT_TOP2_ROOTS = frozenset({'ai', 'airflow', 'tools', 'scripts', 'dbt', 'packages', 'services'})
+_SUBPROJECT_TOP1_ROOTS = frozenset({'sml', 'harness', 'tests', 'tenet', 'src'})
+_SUBPROJECT_STRIP_ROOTS = ('sml', 'harness', 'tenet', 'src', 'ai', 'airflow', 'dbt', 'tools', 'scripts', 'tests')
+_MONOREPO_PROJECTS: frozenset[str] = frozenset()
 
 
 def resolve_project_identity(task_dir, files=()) -> tuple[str, set[str]]:
@@ -3477,30 +3511,47 @@ def resolve_project_identity(task_dir, files=()) -> tuple[str, set[str]]:
     file_strs = [str(f) for f in (files or ()) if str(f).strip()]
     file_lowers = [f.lower().replace('\\', '/') for f in file_strs]
 
-    if ('small model lab' in raw_lower or 'small model lab' in norm_lower
-            or any(f.startswith('sml/') or f.startswith('tenet')
-                   or '/sml/' in f or '/tenet/' in f for f in file_lowers)):
-        project_id = 'personal/small-model-lab'
-    elif norm_lower.endswith('/harness') or '/harness/' in norm_lower:
-        project_id = 'personal/harness'
-    elif norm_lower.endswith('/herdr') or '/herdr/' in norm_lower:
-        project_id = 'personal/herdr'
-    elif ('analytics-airflow-app' in norm_lower
-          or '/wt-' in raw_lower
-          or any(f.startswith(('airflow/dags', 'tools/metric_spec'))
-                 or '/airflow/dags/' in f or '/tools/metric_spec/' in f for f in file_lowers)):
-        project_id = 'medvidi/analytics-airflow-app'
-    elif ('analytics-gitops' in norm_lower
-          or '/worktrees/gitops-' in raw_lower
-          or '/.worktrees/' in raw_lower
-          or '/.tools/opencode-guard-state/worktrees/' in raw_lower
-          or any(f.startswith(('ai/serving', 'ai/mcp', 'ai/local_copilot', 'ai/graphiti',
-                               'ai/security', 'ai/web', 'ai/dbt_authoring', 'ai/coding_worker',
-                               'ai/tools', 'ai/sql', 'ai/openspec'))
-                 or '/ai/' in f or '/context/' in f for f in file_lowers)):
-        project_id = 'medvidi/analytics-gitops'
-    else:
-        project_id = norm_dir
+    user_cfg = load_user_projects_config()
+    project_id = None
+    for rule in (user_cfg.get('rules') or ()):
+        if not isinstance(rule, dict) or not rule.get('project_id'):
+            continue
+        needles = [str(n).lower() for n in (rule.get('match_any') or ()) if n]
+        if any(n in raw_lower or n in norm_lower or any(n in fl for fl in file_lowers) for n in needles):
+            project_id = str(rule['project_id'])
+            break
+
+    if project_id is None:
+        if ('small model lab' in raw_lower or 'small model lab' in norm_lower
+                or any(f.startswith('sml/') or f.startswith('tenet')
+                       or '/sml/' in f or '/tenet/' in f for f in file_lowers)):
+            project_id = 'personal/small-model-lab'
+        elif norm_lower.endswith('/harness') or '/harness/' in norm_lower:
+            project_id = 'personal/harness'
+        elif norm_lower.endswith('/herdr') or '/herdr/' in norm_lower:
+            project_id = 'personal/herdr'
+        else:
+            parts = [p for p in Path(norm_dir).parts if p not in ('/', '\\')]
+            is_wt = any(m in raw for m in ('/.tools/opencode-guard-state/worktrees/', '/.worktrees/', '/worktrees/'))
+            last_seg = parts[-1].lower() if parts else ''
+            is_named_mono = last_seg in ('gitops', 'airflow') or last_seg.endswith(('-gitops', '-airflow'))
+            if len(parts) >= 2 and (is_wt or is_named_mono):
+                org_seg, repo_seg = parts[-2].lower(), last_seg
+                for marker in ('/.tools/opencode-guard-state/worktrees/', '/.worktrees/', '/worktrees/'):
+                    if marker in raw:
+                        head, _, tail = raw.partition(marker)
+                        wt_name = tail.partition('/')[0].lower()
+                        hparts = [p for p in Path(head).parts if p not in ('/', '\\')]
+                        if hparts:
+                            org_seg = hparts[-1].lower()
+                            if marker == '/worktrees/' and '-' in wt_name:
+                                repo_seg = wt_name.split('-', 1)[0]
+                        break
+                if '-' in repo_seg and repo_seg.rsplit('-', 1)[-1] in ('gitops', 'airflow'):
+                    repo_seg = repo_seg.rsplit('-', 1)[-1]
+                project_id = f'{org_seg}/{repo_seg}' if norm_dir.startswith('/') else norm_dir
+            else:
+                project_id = norm_dir
 
     subprojects: set[str] = set()
     # A task_dir nested inside a subproject (e.g. .../ai/web/capri/src) itself
@@ -3946,8 +3997,10 @@ def load_workspace_lessons(state_dir, task_dir, files=None, max_items=3, max_cha
         if tier == 2 and file_set:
             # For multi-subproject monorepos with an explicit file scope,
             # require a file or subproject match — do not inject lessons from
-            # unrelated subprojects (e.g. ai/local_copilot into ai/serving).
-            if want_project in _MONOREPO_PROJECTS and want_subprojects:
+            # unrelated nested subprojects (e.g. ai/local_copilot into ai/serving).
+            cfg_monorepos = set(load_user_projects_config().get('monorepos') or ()) | _MONOREPO_PROJECTS
+            has_nested_sub = any('/' in s for s in (rec_subprojects | want_subprojects))
+            if (want_project in cfg_monorepos or has_nested_sub) and want_subprojects:
                 continue
         matched.append((tier, rec))
     if not matched:

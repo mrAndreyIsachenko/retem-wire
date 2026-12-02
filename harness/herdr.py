@@ -346,34 +346,34 @@ def _is_run_alive(result: dict, now_ts: float, mtime: float) -> bool:
 
 def _detect_run_project(directory, task_id=None):
     """Best-effort mapping of a run's directory/task_id prefix to a project label."""
+    from harness.sandbox import load_user_projects_config
+
     dir_str = str(directory or "")
     tid = str(task_id or "")
     low_dir, low_tid = dir_str.lower(), tid.lower()
+    user_cfg = load_user_projects_config()
+    for rule in (user_cfg.get("rules") or ()):
+        if not isinstance(rule, dict) or not rule.get("herdr_project"):
+            continue
+        needles = [str(n).lower() for n in (rule.get("match_any") or ()) if n]
+        if any(n in low_dir or n in low_tid for n in needles):
+            return str(rule["herdr_project"])
     if "small model lab" in low_dir or low_tid.startswith("sml_"):
         return "Small Model Lab"
     if "harness" in low_dir or low_tid.startswith(("harness_", "harness-")):
         return "Harness"
-    if ("medvidi" in low_dir
-            or any(key in low_dir for key in (
-                "analytics-gitops",
-                "analytics-airflow-app",
-                "worktrees/gitops-",
-                "worktrees/airflow-",
-            ))
-            or low_tid.startswith((
-                "medvidi_", "gitops", "airflow", "visual-reconcile",
-                "aurora-", "step_journal", "training_",
-            ))):
-        return "medvidi"
+    for marker in ("/.worktrees/", "/worktrees/", "/.tools/opencode-guard-state/worktrees/"):
+        if marker in dir_str:
+            head = dir_str.partition(marker)[0]
+            parts = [p for p in Path(head).parts if p not in ("/", "\\")]
+            if parts:
+                return parts[-1]
     if directory:
         try:
             name = Path(directory).name
         except (OSError, ValueError):
             return None
-        name = str(name or "")
-        if name.lower().startswith(("wt-", "gitops-", "airflow-")):
-            return "medvidi"
-        return name or None
+        return str(name or "") or None
     return None
 
 
@@ -1164,7 +1164,19 @@ def herdr_run_action(
     return {"status": "error", "reason": "unknown action: %r" % (action,)}
 
 
-DEFAULT_SML_DIR = os.environ.get("HARNESS_SML_DIR", "/Users/mr_a_i/Developer/personal/Small Model Lab")
+def _default_sml_dir() -> str:
+    from harness.sandbox import load_user_projects_config
+
+    env_val = os.environ.get("HARNESS_SML_DIR")
+    if env_val:
+        return env_val
+    cfg_val = load_user_projects_config().get("sml_dir")
+    if isinstance(cfg_val, str) and cfg_val.strip():
+        return cfg_val.strip()
+    return str(Path.home() / "Small Model Lab")
+
+
+DEFAULT_SML_DIR = _default_sml_dir()
 
 _SML_METRIC_KEYS = (
     "accuracy", "exact_match", "em", "f1", "pass_rate",

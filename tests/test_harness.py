@@ -7786,7 +7786,7 @@ class TestH55H57Fixes(unittest.TestCase):
             root = Path(tmp).resolve()
             (root / 'consts.py').write_text(
                 'MAX_RETRIES = 5\n'
-                'DEFAULT_NAME = "medvidi"\n'
+                'DEFAULT_NAME = "acme"\n'
                 'def retry_call(fn, attempts=None):\n'
                 '    """Call ``fn`` up to ``attempts`` times."""\n'
                 '    INTERNAL_BODY_TOKEN = fn()\n'
@@ -9453,7 +9453,7 @@ class TestHerdrIntegration(unittest.TestCase):
         run_a = runs_dir / 'run-taskjson'
         run_a.mkdir(parents=True)
         (run_a / 'task.json').write_text(json.dumps(
-            {'directory': '/Users/u/work/medvidi/worktrees/gitops-demo'}))
+            {'directory': '/Users/u/work/acme/worktrees/gitops-demo'}))
         (run_a / 'result.json').write_text(json.dumps({
             'run_id': 'run-taskjson', 'status': 'success', 'task_id': 't1',
             'model': 'm', 'steps': 1, 'cost_usd': 0.01,
@@ -9466,8 +9466,8 @@ class TestHerdrIntegration(unittest.TestCase):
         }))
         data = harness_herdr.build_herdr_dashboard_data(self.root)
         recent = {r['run_id']: r for r in data['recent_runs']}
-        self.assertEqual(recent['run-taskjson']['project'], 'medvidi')
-        self.assertIn('medvidi', data['projects'])
+        self.assertEqual(recent['run-taskjson']['project'], 'acme')
+        self.assertIn('acme', data['projects'])
         self.assertEqual(data['active_runs'], [])
 
     def test_parse_worker_log_steps_and_selected_detail(self):
