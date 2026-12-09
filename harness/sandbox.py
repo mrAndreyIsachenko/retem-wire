@@ -4486,6 +4486,8 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
             started_ref = [None]
             active_max_steps = [task['max_steps']]
             active_timeout_seconds = [task['timeout_seconds']]
+            active_model = [task.get('model')]
+            proxy_ref = [None]
             try:
                 if task['mode'] != 'command':
                     verify_db(db)
@@ -4500,7 +4502,19 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                             if snap_cur is None:
                                 return None
                             m_cur = metrics(snap_cur)
-                            reason = violation(m_cur, budget, active_max_steps[0])
+                            allow_stream_retry = False
+                            if m_cur.get('model_error') and proxy_ref[0] is not None:
+                                disp = proxy_ref[0].summary().get('dispatched') or ()
+                                if disp and disp[-1].get('error') in (
+                                    'sse_stream_wall_timeout', 'TimeoutError', 'URLError'
+                                ):
+                                    transient_errs = sum(
+                                        1 for d in disp
+                                        if d.get('error') in ('sse_stream_wall_timeout', 'TimeoutError', 'URLError')
+                                    )
+                                    allow_stream_retry = transient_errs <= 2
+                            eff_m = dict(m_cur, model_error=False) if allow_stream_retry else m_cur
+                            reason = violation(eff_m, budget, active_max_steps[0], model=active_model[0])
                             if reason:
                                 return reason
                             if m_cur['steps'] >= active_max_steps[0] and not m_cur['unfinished']:
@@ -4526,6 +4540,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                 if task.get('archive_observations')
                                 else None
                             )))
+                        proxy_ref[0] = proxy
                     base_url = (proxy.base_url if proxy is not None
                                 else ('http://127.0.0.1:9/api/v1' if (check and is_real_cli) else None))
                     preflight(cli, task, run_dir, base_url=base_url, check=check)
@@ -4709,6 +4724,7 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                             and task.get('model') != DEFAULT_REPAIR_MODEL
                                             and task.get('upstream_mode', 'openrouter') == 'openrouter')
                                         else task['model'])
+                                    active_model[0] = repair_model
                                     repair_task = dict(
                                         task,
                                         model=repair_model,
@@ -4780,6 +4796,9 @@ def run_task(task_path, *, cli=None, db=None, state=None, check=False, upstream_
                                                 repair_salvage_reason = str(exc)
                                                 event(run_dir, 'micro_repair_salvage_started',
                                                       reason=repair_salvage_reason)
+                                            elif salvage_candidate is None and str(exc) in SALVAGEABLE_BLOCK_REASONS:
+                                                event(run_dir, 'micro_repair_aborted', reason=str(exc))
+                                                break
                                             else:
                                                 if salvage_candidate is not None:
                                                     raise GuardError(salvage_candidate) from None

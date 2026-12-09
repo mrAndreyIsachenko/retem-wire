@@ -1,6 +1,6 @@
 """Agent Harness toolkit: L7 OpenRouter control-plane proxy, routing, and static/runtime guards."""
 
-__version__ = '0.1.0'
+__version__ = '0.2.1'
 
 from .finops import (DB, LIMITS, SMART_TIER_LIMITS, STATE,
                      _reconcile_locked, auto_reconcile_from_proxy,

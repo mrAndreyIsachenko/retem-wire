@@ -1562,7 +1562,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         if (raw_cap >= _DEFAULT_MAX_STREAM_SECONDS
                                 and live_tokens >= 64
                                 and (live_tokens / stream_elapsed) >= float(_effective_min_stream_tps())):
-                            effective_stream_cap = max(raw_cap, min(float(self.server.request_timeout), 240.0))
+                            effective_stream_cap = max(raw_cap, 240.0)
                         else:
                             effective_stream_cap = raw_cap
                         remaining_stream = effective_stream_cap - (

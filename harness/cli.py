@@ -28,6 +28,7 @@ import importlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from harness.proxy import OPENROUTER_UPSTREAM, openrouter_proxy
@@ -663,6 +664,74 @@ def _run_doctor(args: argparse.Namespace) -> int:
         render_cockpit_tables(data, recent)
     else:
         print(format_doctor_markdown(data))
+    return 0
+
+
+def gc_state_dir(
+    state_dir: Path | str,
+    *,
+    lock_age_hours: float = 6.0,
+    dry_run: bool = False,
+) -> dict[str, int | bool]:
+    """Safely unlink unheld stale lockfiles in ``<state_dir>/locks``."""
+    import fcntl
+
+    root = Path(state_dir).expanduser().resolve()
+    locks_dir = root / "locks"
+    cutoff = time.time() - max(0.0, float(lock_age_hours)) * 3600.0
+    scanned = removed = active = recent = 0
+    if locks_dir.is_dir():
+        for p in sorted(locks_dir.glob("*.lock")):
+            scanned += 1
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_mtime > cutoff:
+                recent += 1
+                continue
+            fd = -1
+            try:
+                fd = os.open(p, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    active += 1
+                    continue
+                if not dry_run:
+                    p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    return {
+        "dry_run": bool(dry_run),
+        "locks_scanned": scanned,
+        "locks_removed": removed,
+        "locks_active": active,
+        "locks_recent_kept": recent,
+    }
+
+
+def _run_gc(args: argparse.Namespace) -> int:
+    summary = gc_state_dir(
+        args.state_dir,
+        lock_age_hours=args.lock_age_hours,
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(summary, indent=2, sort_keys=True))
+    else:
+        mode = " (dry-run)" if summary["dry_run"] else ""
+        print(
+            f"retem gc{mode}: removed {summary['locks_removed']}/{summary['locks_scanned']} "
+            f"stale locks (active={summary['locks_active']}, recent_kept={summary['locks_recent_kept']})"
+        )
     return 0
 
 
@@ -1578,6 +1647,13 @@ def _build_parser() -> argparse.ArgumentParser:
     provenance_cmd.add_argument('--state-dir', default=default_state_dir)
     provenance_cmd.add_argument('--json', action='store_true')
     provenance_cmd.set_defaults(handler=_run_provenance)
+
+    gc_cmd = subparsers.add_parser('gc', help='Garbage-collect stale unheld lockfiles in the state directory.')
+    gc_cmd.add_argument('--state-dir', default=default_state_dir)
+    gc_cmd.add_argument('--lock-age-hours', type=float, default=6.0, help='Minimum lockfile age in hours (default: 6)')
+    gc_cmd.add_argument('--dry-run', action='store_true', help='Report stale locks without deleting')
+    gc_cmd.add_argument('--json', action='store_true')
+    gc_cmd.set_defaults(handler=_run_gc)
 
     return parser
 

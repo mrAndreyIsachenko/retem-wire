@@ -905,6 +905,47 @@ class ConcurrentReadOnlyCompanionTests(unittest.TestCase):
                   in (Path(res['artifact']) / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
         self.assertIn('micro_repair_no_change', [ev.get('event') for ev in events])
 
+    def test_micro_repair_timeout_preserves_primary_validation_failed(self):
+        import json
+        import sys
+        from pathlib import Path
+        from harness.finops import GuardError
+
+        self.test_file.write_text(
+            'from mod import VALUE\n'
+            'def test_val():\n'
+            '    assert VALUE == 2\n',
+            encoding='utf-8',
+        )
+        calls = []
+
+        def fake_model_run(cli, db, task, run_dir, result, budget, **kwargs):
+            calls.append(1)
+            if len(calls) == 1:
+                self.mod_file.write_text('VALUE = 99\n', encoding='utf-8')
+                result['steps'] = 1
+                result['cost'] = 0.01
+                return
+            raise GuardError('worker_timeout')
+
+        res = self._run_model_task({
+            'task_id': 'h90-repair-timeout-preserves-validation',
+            'mode': 'model',
+            'directory': str(self.repo),
+            'files': [str(self.mod_file)],
+            'test_argv': [sys.executable, '-m', 'pytest', str(self.test_file)],
+            'max_steps': 4,
+            'budget_usd': 0.5,
+            'prompt': 'set VALUE=2',
+        }, fake_model_run)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(res['status'], 'blocked')
+        self.assertEqual(res['reason'], 'validation_failed')
+        events = [json.loads(line) for line
+                  in (Path(res['artifact']) / 'events.jsonl').read_text(encoding='utf-8').splitlines()]
+        self.assertIn('micro_repair_aborted', [ev.get('event') for ev in events])
+
     def test_micro_repair_spend_threshold_blocks_round_2(self):
         import sys
 
@@ -2809,6 +2850,36 @@ class TestH100ResumablePlans(unittest.TestCase):
         self.assertGreaterEqual(captured_manifest['max_steps'], 28)
         self.assertGreaterEqual(captured_manifest['max_cost_usd'], 0.50)
         self.assertIn('Finish edge case', captured_manifest['prompt'])
+
+        locks_dir = os.path.join(self.state, 'locks')
+        os.makedirs(locks_dir, exist_ok=True)
+        stale_lock = os.path.join(locks_dir, 'stale.lock')
+        held_lock = os.path.join(locks_dir, 'held.lock')
+        fresh_lock = os.path.join(locks_dir, 'fresh.lock')
+        for lp in (stale_lock, held_lock, fresh_lock):
+            with open(lp, 'w', encoding='utf-8') as fh:
+                fh.write('')
+        import fcntl
+        import time
+        old_ts = time.time() - 8 * 3600
+        os.utime(stale_lock, (old_ts, old_ts))
+        os.utime(held_lock, (old_ts, old_ts))
+        held_fd = os.open(held_lock, os.O_RDWR)
+        try:
+            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            buf_gc = io.StringIO()
+            with contextlib.redirect_stdout(buf_gc):
+                rc_gc = cli.main(['gc', '--state-dir', self.state, '--lock-age-hours', '6', '--json'])
+            self.assertEqual(rc_gc, 0)
+            gc_res = self.json.loads(buf_gc.getvalue())
+            self.assertEqual(gc_res['locks_removed'], 1)
+            self.assertEqual(gc_res['locks_active'], 1)
+            self.assertGreaterEqual(gc_res['locks_recent_kept'], 1)
+            self.assertFalse(os.path.exists(stale_lock))
+            self.assertTrue(os.path.exists(held_lock))
+            self.assertTrue(os.path.exists(fresh_lock))
+        finally:
+            os.close(held_fd)
 
 
 if __name__ == '__main__':
