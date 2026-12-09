@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 434" width="920" height="434">
+  <style>
+    text { font-family: 'SF Mono', 'JetBrains Mono', Menlo, Consolas, monospace; font-size: 15px; }
+    .d0 { opacity: 0; animation: fade 9s infinite; animation-delay: 0.08s; }
+    .d1 { opacity: 0; animation: fade 9s infinite; animation-delay: 0.24s; }
+    .d2 { opacity: 0; animation: fade 9s infinite; animation-delay: 0.40s; }
+    .d3 { opacity: 0; animation: fade 9s infinite; animation-delay: 0.54s; }
+    .d4 { opacity: 0; animation: fade 9s infinite; animation-delay: 0.68s; }
+    .lock { opacity: 0; animation: fade 9s infinite; animation-delay: 0.82s; }
+    .cmd { opacity: 0; animation: fade 9s infinite; animation-delay: 1.35s; }
+    .out0 { opacity: 0; animation: fade 9s infinite; animation-delay: 1.85s; }
+    .out1 { opacity: 0; animation: fade 9s infinite; animation-delay: 2.25s; }
+    .out2 { opacity: 0; animation: fade 9s infinite; animation-delay: 2.60s; }
+    .out3 { opacity: 0; animation: fade 9s infinite; animation-delay: 2.95s; }
+    @keyframes fade {
+      0% { opacity: 0; }
+      6% { opacity: 1; }
+      92% { opacity: 1; }
+      98% { opacity: 0; }
+      100% { opacity: 0; }
+    }
+  </style>
+  <rect width="920" height="434" rx="12" fill="#1E1F22" stroke="#32343B" stroke-width="1.5"/>
+  <rect width="920" height="38" rx="12" fill="#25272C"/>
+  <rect y="26" width="920" height="12" fill="#25272C"/>
+  <line x1="0" y1="38" x2="920" y2="38" stroke="#32343B" stroke-width="1"/>
+  <circle cx="22" cy="19" r="5.5" fill="#E06C75"/>
+  <circle cx="40" cy="19" r="5.5" fill="#DF7C59"/>
+  <circle cx="58" cy="19" r="5.5" fill="#98C379"/>
+  <text x="460" y="24" fill="#A1A1AA" font-size="13" text-anchor="middle">zsh — retem-wire v0.2.1 · L7 Wire Proxy &amp; FinOps Control Plane</text>
+  <text x="34" y="70" fill="#8E8E98" font-size="13"><tspan fill="#A1A1AA" font-weight="700">WEIGHTS, AGENTS &amp; METAL</tspan>  ·  Symmetric 5×5 Tooling Square (G = Gᵀ)</text>
+  <text x="34" y="104" fill="#DF7C59" font-weight="700" class="lock">▸</text>
+  <text x="192" y="104" fill="#DF7C59" font-weight="700" class="lock">◂</text>
+  <text x="58" y="104" fill="#FDE2D6" font-weight="800" text-decoration="underline" class="lock">R</text>
+  <text x="84" y="104" fill="#DF7C59" font-weight="800" class="d1">E</text>
+  <text x="110" y="104" fill="#DF7C59" font-weight="800" class="d2">T</text>
+  <text x="136" y="104" fill="#DF7C59" font-weight="800" class="d3">E</text>
+  <text x="162" y="104" fill="#DF7C59" font-weight="800" class="d4">M</text>
+  <text x="224" y="104" fill="#F4F4F5" font-weight="700" class="lock">retem-wire</text>
+  <text x="348" y="104" fill="#DF7C59" class="lock">· L7 agent guard proxy, worktree &amp; FinOps</text>
+  <text x="58" y="134" fill="#88C0DD" font-weight="800" class="d1">E</text>
+  <text x="84" y="134" fill="#A1A1AA" font-weight="500" class="d0">D</text>
+  <text x="110" y="134" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="136" y="134" fill="#52525B" font-weight="500" class="d2">R</text>
+  <text x="162" y="134" fill="#52525B" font-weight="500" class="d3">E</text>
+  <text x="224" y="134" fill="#A1A1AA" font-weight="400" class="lock">edere-eval</text>
+  <text x="348" y="134" fill="#8E8E98" class="lock">· AST patch verifier &amp; DPO/SFT outcome grader</text>
+  <text x="58" y="164" fill="#88C0DD" font-weight="800" class="d2">T</text>
+  <text x="84" y="164" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="110" y="164" fill="#A1A1AA" font-weight="500" class="d0">N</text>
+  <text x="136" y="164" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="162" y="164" fill="#52525B" font-weight="500" class="d2">T</text>
+  <text x="224" y="164" fill="#A1A1AA" font-weight="400" class="lock">tenet-lab</text>
+  <text x="348" y="164" fill="#8E8E98" class="lock">· Subspace weight surgery, LoRA &amp; GGUF/FP8</text>
+  <text x="58" y="194" fill="#88C0DD" font-weight="800" class="d3">E</text>
+  <text x="84" y="194" fill="#52525B" font-weight="500" class="d2">R</text>
+  <text x="110" y="194" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="136" y="194" fill="#A1A1AA" font-weight="500" class="d0">M</text>
+  <text x="162" y="194" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="224" y="194" fill="#A1A1AA" font-weight="400" class="lock">ereme-box</text>
+  <text x="348" y="194" fill="#8E8E98" class="lock">· Ephemeral git worktree &amp; Seatbelt sandbox</text>
+  <text x="58" y="224" fill="#88C0DD" font-weight="800" class="d4">M</text>
+  <text x="84" y="224" fill="#52525B" font-weight="500" class="d3">E</text>
+  <text x="110" y="224" fill="#52525B" font-weight="500" class="d2">T</text>
+  <text x="136" y="224" fill="#52525B" font-weight="500" class="d1">E</text>
+  <text x="162" y="224" fill="#A1A1AA" font-weight="500" class="d0">R</text>
+  <text x="224" y="224" fill="#A1A1AA" font-weight="400" class="lock">meter-scan</text>
+  <text x="348" y="224" fill="#8E8E98" class="lock">· Agent web readiness &amp; DOM protocol scanner</text>
+  <text x="34" y="280" fill="#DF7C59" font-weight="700" class="cmd">❯ <tspan fill="#F4F4F5">retem </tspan><tspan fill="#88C0DD" font-weight="500">serve --port 8787 --enforce-egress-guard</tspan></text>
+  <text x="34" y="308" fill="#8E8E98" class="out0">[retem] Listening on 127.0.0.1:8787 · 3,487 supervised runs · 0 third-party deps</text>
+  <text x="34" y="333" fill="#88C0DD" class="out1">  ✓ Sticky KV-cache router     : pinned healthy provider (TTFT &lt;20s · &gt;=8 tok/s)</text>
+  <text x="34" y="358" fill="#DF7C59" class="out2">  ✓ Tier-1 -&gt; Tier-2 cascade   : deepseek-v4.1-flash ($0.01/run) -&gt; glm-5.3 rescue</text>
+  <text x="34" y="383" fill="#F4F4F5" class="out3">  ✓ Wire &amp; sandbox guards      : AST · secret/PHI egress · duplicate-loop breaker</text>
+</svg>

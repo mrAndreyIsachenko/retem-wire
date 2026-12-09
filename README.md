@@ -6,6 +6,10 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB.svg)](./pyproject.toml)
 [![Dependencies: 0](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-success.svg)](./pyproject.toml)
 
+<p align="center">
+  <img src="./assets/retem-square.svg" alt="retem-wire Sator Square terminal session" width="100%">
+</p>
+
 **Stop paying OpenRouter 3× for cold KV-caches, runaway tool-call loops, and slow-drip providers.**
 
 `retem-wire` (CLI: `retem` / `harness`, from Latin *rētem* — *the net / wire*) is a **pure-Python (`0` dependencies)** local L7 guard proxy, transactional worktree sandbox, and FinOps control plane that sits between **any** coding agent (**OpenCode, Cline, Roo Code, Aider, Codex CLI, Continue**) and OpenRouter / vLLM / llama.cpp.
