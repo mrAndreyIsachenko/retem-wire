@@ -1760,6 +1760,9 @@ class SeatbeltSandboxTests(unittest.TestCase):
                     f'Path({str(Path(allowed_tmp) / rel)!r}).write_text({content!r})\n'
                     for rel, content in writes.items())
             )
+            import shutil
+            if not shutil.which('sandbox-exec'):
+                self.skipTest('macOS sandbox-exec not available')
             ok_argv = wrap_argv_with_seatbelt([sys.executable, '-c', script], profile_path)
             ok_proc = subprocess.run(ok_argv, capture_output=True, text=True)
             if ok_proc.returncode == 71 and 'Operation not permitted' in ok_proc.stderr:

@@ -2201,6 +2201,8 @@ class TestFinopsAndSandboxUnit(HarnessTestCase):
             with open(manifest_path, 'w', encoding='utf-8') as fh:
                 json.dump({
                     'task_id': 'cli-check-1',
+                    'mode': 'command',
+                    'command_argv': [sys.executable, '-c', 'pass'],
                     'directory': tmp,
                     'files': [target],
                     'prompt': 'Check target.py',
@@ -7759,9 +7761,9 @@ class TestH55H57Fixes(unittest.TestCase):
             (repo / 'pkg' / 'helper.py').write_text('def run_helper():\n    return 1\n')
             mod = repo / 'pkg' / 'tests' / 'test_alpha.py'
             mod.write_text('def test_alpha():\n    assert True\n')
-            for argv in (['init', '-q'], ['add', '.'], ['commit', '-qm', 'init'],
-                         ['config', 'user.email', 't@t'], ['config', 'user.name', 't']):
-                subprocess.run(['/usr/bin/git'] + argv, cwd=repo, capture_output=True, check=True)
+            for argv in (['init', '-q'], ['config', 'user.email', 't@t'],
+                         ['config', 'user.name', 't'], ['add', '.'], ['commit', '-qm', 'init']):
+                subprocess.run(['git'] + argv, cwd=repo, capture_output=True, check=True)
             run_dir = Path(tmp) / 'runs' / 'h65'
             run_dir.mkdir(parents=True)
             task = validate_task({
