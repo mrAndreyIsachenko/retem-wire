@@ -38,14 +38,19 @@ uvx --from retem-wire retem serve --port 8787 --enforce-egress-guard
 # (or directly from GitHub before PyPI sync: uvx --from git+https://github.com/mrAndreyIsachenko/retem-wire retem serve --port 8787)
 ```
 
-Point **any** OpenAI-compatible coding agent (`OpenCode`, `Aider`, `Cline`, `Roo Code`, `Codex CLI`) at `http://127.0.0.1:8787`:
+Point **any** OpenAI- or Anthropic-compatible coding agent (`Claude Code`, `OpenCode`, `Aider`, `Cline`, `Roo Code`, `Codex CLI`) at `http://127.0.0.1:8787`:
 
 ```bash
+# OpenAI wire clients (OpenCode, Aider, Cline, Roo Code, Codex CLI)
 export OPENAI_BASE_URL="http://127.0.0.1:8787"
 export OPENAI_API_KEY="$OPENROUTER_API_KEY"
+
+# Anthropic wire clients (Claude Code — native /v1/messages & /v1/messages/count_tokens)
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+export ANTHROPIC_API_KEY="$OPENROUTER_API_KEY"
 ```
 
-Every `/chat/completions` and `/responses` turn now gets automatic **sticky KV-cache provider pinning**, **TTFT + `<8 tok/s` slow-stream circuit breaking**, **adaptive CoT token budgets**, **wire-level secret/PHI egress blocking**, and **duplicate tool-call loop interception**.
+Every `/v1/messages`, `/chat/completions`, and `/responses` turn now gets automatic **sticky KV-cache provider pinning**, **TTFT + `<8 tok/s` slow-stream circuit breaking**, **adaptive CoT token budgets**, **wire-level secret/PHI egress blocking**, and **duplicate tool-call loop interception**.
 
 ---
 

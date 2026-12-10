@@ -50,6 +50,14 @@ except ImportError:  # pragma: no cover - routing module without provider prefs 
     MODEL_PROVIDER_PREFS = ()
 from .routing import ProviderHealthStore, apply_provider_routing, canonicalize_provider_slug
 from .telemetry import HarnessTracer
+from .anthropic_wire import (
+    AnthropicSSEStreamAdapter,
+    anthropic_to_openai_request,
+    estimate_anthropic_input_tokens,
+    is_anthropic_count_tokens_path,
+    is_anthropic_messages_path,
+    openai_to_anthropic_response,
+)
 
 #: Built-in edit tools whose presence conflicts with bundled patch tools.
 _CONFLICTING_EDIT_TOOLS = frozenset({'edit', 'write', 'multiedit', 'harness_multiedit', 'harness_apply_patch'})
@@ -700,6 +708,12 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             if token:
                 with self.server._lock:
                     self.server._auth_bearer = token
+                return
+        # Anthropic SDK / Claude Code authenticate with ``x-api-key``.
+        api_key = (self.headers.get('x-api-key') or '').strip()
+        if api_key:
+            with self.server._lock:
+                self.server._auth_bearer = api_key
 
     def _forward(self, method):
         self._capture_auth()
@@ -713,7 +727,28 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
         if task_id is None and sml_request_id is not None and '-step-' in sml_request_id:
             task_id = sml_request_id.split('-step-', 1)[0].strip() or None
         body = self._read_body() if method == 'POST' else None
+        if method == 'POST' and is_anthropic_count_tokens_path(self.path):
+            try:
+                count_obj = json.loads(body) if body else {}
+            except (UnicodeDecodeError, ValueError):
+                count_obj = {}
+            tok = estimate_anthropic_input_tokens(
+                count_obj if isinstance(count_obj, dict) else {})
+            count_payload = json.dumps({'input_tokens': tok}).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(count_payload)))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            try:
+                self.wfile.write(count_payload)
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         entry = None
+        is_anthropic = False
+        anthropic_req_model = ''
         req_model_key = ''
         def_model_key = _canonical_model_key(self.server.default_model)
         routed_model = self.server.default_model or ''
@@ -751,6 +786,17 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 payload = json.loads(body)
             except (UnicodeDecodeError, ValueError):
                 payload = None
+            is_anthropic = (method == 'POST'
+                            and is_anthropic_messages_path(self.path))
+            if is_anthropic and isinstance(payload, dict):
+                anthropic_req_model = str(payload.get('model')
+                                          or self.server.default_model or '')
+                payload = anthropic_to_openai_request(payload)
+                # Route the translated body at the chat-completions endpoint so
+                # downstream routing, provider pinning and `_target_url` agree.
+                self.path = ('/api/v1/chat/completions'
+                             if self.path.startswith('/api/v1')
+                             else '/v1/chat/completions')
             endpoint_kind = _endpoint_kind_for(self.path)
             early_raw_model = (payload.get('model')
                                if isinstance(payload, dict) and isinstance(payload.get('model'), str)
@@ -1219,6 +1265,10 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
             val = self.headers.get(h)
             if val is not None:
                 headers[h] = val
+        if 'Authorization' not in headers:
+            api_key = (self.headers.get('x-api-key') or '').strip()
+            if api_key:
+                headers['Authorization'] = f'Bearer {api_key}'
         req = urllib.request.Request(self._target_url(), data=body, headers=headers, method=method)
         req_start = time.monotonic()
         degraded_provider = [front_provider]
@@ -1449,6 +1499,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     store_model = ((routed_model or self.server.default_model)
                                    if self.server.default_model is not None else None)
                     self.server.health_store.set_sticky(observed, store_model)
+            sse_adapter = (AnthropicSSEStreamAdapter(requested_model=anthropic_req_model)
+                           if is_anthropic else None)
             with resp:
                 if entry is not None:
                     with self.server._lock:
@@ -1467,6 +1519,20 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                 tail = b''
                 non_sse_chunks = [] if (entry is not None and not is_sse) else None
                 non_sse_bytes = 0
+
+                def _write_out(data):
+                    """Write client bytes, translating upstream SSE for Anthropic."""
+                    if sse_adapter is not None:
+                        data = sse_adapter.feed_line(data)
+                    if not data:
+                        return
+                    self.wfile.write(data)
+                    self.wfile.flush()
+
+                err_frame = (
+                    b'data: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n'
+                    if sse_adapter is not None else
+                    b'\n\ndata: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n\n')
 
                 def _accumulate_sse_delta(obj):
                     """Estimate streamed generation size from SSE deltas.
@@ -1548,8 +1614,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     _apply_usage_obj(json.loads(raw_json))
                                 except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
                                     pass
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
+                    _write_out(chunk)
                 while True:
                     # Never touch resp.fp.read1 directly:
                     # decode upstream HTTP/1.1 Transfer-Encoding: chunked frames safely.
@@ -1583,9 +1648,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             except Exception:
                                 pass
                             try:
-                                self.wfile.write(
-                                    b'\n\ndata: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n\n')
-                                self.wfile.flush()
+                                _write_out(err_frame)
                             except OSError:
                                 pass
                             break
@@ -1619,9 +1682,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     except Exception:
                                         pass
                                     try:
-                                        self.wfile.write(
-                                            b'\n\ndata: {"error":{"message":"sse_stream_wall_timeout","code":504}}\n\n')
-                                        self.wfile.flush()
+                                        _write_out(err_frame)
                                     except OSError:
                                         pass
                                     break
@@ -1629,6 +1690,14 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     else:
                         chunk = resp.read(4096)
                     if not chunk:
+                        if sse_adapter is not None:
+                            tail_out = sse_adapter.finish()
+                            if tail_out:
+                                try:
+                                    self.wfile.write(tail_out)
+                                    self.wfile.flush()
+                                except OSError:
+                                    pass
                         if non_sse_chunks:
                             try:
                                 _apply_usage_obj(json.loads(b''.join(non_sse_chunks)))
@@ -1681,8 +1750,7 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                         tail = window[-160:]
                     if is_sse or non_sse_chunks is None:
                         try:
-                            self.wfile.write(chunk)
-                            self.wfile.flush()
+                            _write_out(chunk)
                         except OSError:
                             if entry is not None:
                                 with self.server._lock:
@@ -1700,6 +1768,9 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     if isinstance(obj, dict):
                         _apply_usage_obj(obj)
                         strip_provider_dollar_keys(obj)
+                        if is_anthropic:
+                            obj = openai_to_anthropic_response(
+                                obj, requested_model=anthropic_req_model)
                         raw = json.dumps(obj).encode('utf-8')
                     try:
                         self.wfile.write(raw)
