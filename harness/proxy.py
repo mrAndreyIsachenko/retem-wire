@@ -451,6 +451,80 @@ class GuardError(Exception):
     pass
 
 
+class _OverthinkStreamTracker:
+    """Live SSE token budget guard for inline <think> tags and structured reasoning."""
+
+    def __init__(self, max_tokens: int) -> None:
+        self.max_tokens = int(max_tokens)
+        self.think_chars = 0
+        self.think_chunks = 0
+        self.in_inline_think = False
+        self.answer_started = False
+        self._content_buf = ''
+
+    @property
+    def estimated_tokens(self) -> int:
+        return max(self.think_chars // 4, self.think_chunks)
+
+    def feed_sse_obj(self, obj) -> bool:
+        if self.answer_started or not isinstance(obj, dict):
+            return False
+        choices = obj.get('choices')
+        if not isinstance(choices, list):
+            return False
+        for ch in choices:
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get('delta')
+            if not isinstance(delta, dict):
+                continue
+            if delta.get('tool_calls'):
+                self.answer_started = True
+                self.in_inline_think = False
+                return False
+            for field in ('reasoning', 'reasoning_content'):
+                val = delta.get(field)
+                if isinstance(val, str) and val:
+                    self.think_chars += len(val)
+                    self.think_chunks += 1
+            content = delta.get('content')
+            if isinstance(content, str) and content:
+                self._content_buf += content
+                if not self.in_inline_think:
+                    stripped = self._content_buf.lstrip()
+                    if stripped.startswith('<think>'):
+                        self.in_inline_think = True
+                        after_open = stripped[len('<think>'):]
+                        close_idx = after_open.find('</think>')
+                        if close_idx != -1:
+                            self.think_chars += close_idx
+                            self.think_chunks += 1
+                            self.in_inline_think = False
+                            self.answer_started = True
+                            return False
+                        self.think_chars += len(after_open)
+                        self.think_chunks += 1
+                        self._content_buf = after_open[-7:] if after_open else ''
+                    elif stripped and not '<think>'.startswith(stripped):
+                        self.answer_started = True
+                        return False
+                else:
+                    close_idx = self._content_buf.find('</think>')
+                    if close_idx != -1:
+                        self.in_inline_think = False
+                        self.answer_started = True
+                        return False
+                    self.think_chars += len(content)
+                    self.think_chunks += 1
+                    if len(self._content_buf) > 7:
+                        self._content_buf = self._content_buf[-7:]
+        if self.answer_started:
+            return False
+        if self.max_tokens <= 0:
+            return self.think_chunks > 0
+        return self.estimated_tokens > self.max_tokens
+
+
 class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -465,6 +539,7 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                  max_context_tokens: int | None = None,
                  sml_results_dir: str | Path | None = None,
                  max_steps: int | None = None,
+                 max_think_tokens: int | None = None,
                  read_only_files: Iterable[str] | None = None,
                  sql_unique_keys: Mapping[str, Collection[str]] | None = None,
                  observation_archive_dir: str | Path | None = None):
@@ -473,9 +548,12 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         self.request_timeout = request_timeout
         self.default_model = default_model
         self.max_steps = max_steps
+        self.max_think_tokens = max_think_tokens
         self.sql_unique_keys = sql_unique_keys
         self._rejected_fanout_sql_hashes: set[str] = set()
-        self.reasoning_max_tokens = reasoning_max_tokens
+        self.reasoning_max_tokens = (
+            reasoning_max_tokens if reasoning_max_tokens is not None else max_think_tokens
+        )
         self.allowed_files = list(allowed_files or [])
         self.allowed_models = list(allowed_models) if allowed_models is not None else None
         self.enforce_egress_guard = bool(enforce_egress_guard)
@@ -499,7 +577,7 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         else:
             self.known_tables = None
         self.require_prior_inspect = bool(require_prior_inspect)
-        if upstream_mode not in ('openrouter', 'vllm', 'openai', 'llamacpp'):
+        if upstream_mode not in ('openrouter', 'vllm', 'sglang', 'openai', 'llamacpp'):
             raise ValueError(f'unsupported upstream_mode: {upstream_mode!r}')
         self.upstream_mode = upstream_mode
         self.fallback_teacher_model = fallback_teacher_model
@@ -521,6 +599,7 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
         self._compacted_reads = 0
         self._edit_hints_injected = 0
         self._cot_slop_warnings = 0
+        self._overthink_breaks = 0
         self.degraded_providers = (set(health_store.active_degraded())
                                    if health_store is not None else set())
         self.sticky_provider = (health_store.get_sticky(default_model)
@@ -576,7 +655,8 @@ class OpenRouterGuardProxy(http.server.ThreadingHTTPServer):
                     'spans': list(self.tracer.spans),
                     'compacted_reads': self._compacted_reads,
                     'edit_hints_injected': self._edit_hints_injected,
-                    'cot_slop_warnings': self._cot_slop_warnings}
+                    'cot_slop_warnings': self._cot_slop_warnings,
+                    'overthink_breaks': self._overthink_breaks}
 
     def task_summaries(self) -> dict[str, dict]:
         with self._lock:
@@ -1601,6 +1681,62 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                             if isinstance(cost, (int, float)):
                                 entry['stream_cost'] = float(cost)
 
+                overthink_tracker = (
+                    _OverthinkStreamTracker(self.server.max_think_tokens)
+                    if (is_sse and self.server.max_think_tokens is not None)
+                    else None
+                )
+                overthink_tripped = False
+
+                def _check_overthink_chunk(raw_chunk: bytes) -> bool:
+                    nonlocal overthink_tripped
+                    if overthink_tracker is None or overthink_tripped:
+                        return False
+                    stripped_line = raw_chunk.strip()
+                    if not stripped_line.startswith(b'data:'):
+                        return False
+                    raw_payload = stripped_line[5:].strip()
+                    if not raw_payload or raw_payload == b'[DONE]':
+                        return False
+                    try:
+                        parsed_obj = json.loads(raw_payload)
+                    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                        return False
+                    if not overthink_tracker.feed_sse_obj(parsed_obj):
+                        return False
+                    overthink_tripped = True
+                    with self.server._lock:
+                        self.server._overthink_breaks += 1
+                        if entry is not None:
+                            entry['overthink_tripped'] = True
+                    try:
+                        self.server.tracer.record_span(
+                            'guard.overthink_circuit_breaker',
+                            kind='GUARDRAIL',
+                            status='ERROR',
+                            attributes={
+                                'guardrail.name': 'overthink_circuit_breaker',
+                                'guardrail.triggered': True,
+                                'harness.max_think_tokens': int(self.server.max_think_tokens),
+                                'harness.estimated_think_tokens': overthink_tracker.estimated_tokens,
+                            },
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        if overthink_tracker.in_inline_think:
+                            _write_out(
+                                b'data: {"choices":[{"index":0,"delta":{"content":"</think>\\n"},'
+                                b'"finish_reason":null}]}\n\n'
+                            )
+                        _write_out(
+                            b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}\n\n'
+                            b'data: [DONE]\n\n'
+                        )
+                    except OSError:
+                        pass
+                    return True
+
                 # Feed preflight (keepalive/first real) chunks through the
                 # same stream processing path.
                 for pc in preflight_chunks:
@@ -1614,8 +1750,10 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     _apply_usage_obj(json.loads(raw_json))
                                 except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
                                     pass
+                    if _check_overthink_chunk(chunk):
+                        break
                     _write_out(chunk)
-                while True:
+                while not overthink_tripped:
                     # Never touch resp.fp.read1 directly:
                     # decode upstream HTTP/1.1 Transfer-Encoding: chunked frames safely.
                     if is_sse:
@@ -1748,6 +1886,8 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                                     except ValueError:
                                         pass
                         tail = window[-160:]
+                    if is_sse and _check_overthink_chunk(chunk):
+                        break
                     if is_sse or non_sse_chunks is None:
                         try:
                             _write_out(chunk)
@@ -1888,6 +2028,7 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                      max_context_tokens: int | None = None,
                      sml_results_dir: str | Path | None = None,
                      max_steps: int | None = None,
+                     max_think_tokens: int | None = None,
                      read_only_files: Iterable[str] | None = None,
                      observation_archive_dir: str | Path | None = None,
                      sql_unique_keys: Mapping[str, Collection[str]] | None = None):
@@ -1902,6 +2043,7 @@ def openrouter_proxy(gate, *, upstream_url=OPENROUTER_UPSTREAM, request_timeout=
                                max_context_tokens=max_context_tokens,
                                sml_results_dir=sml_results_dir,
                                max_steps=max_steps,
+                               max_think_tokens=max_think_tokens,
                                read_only_files=read_only_files,
                                observation_archive_dir=observation_archive_dir,
                                sql_unique_keys=sql_unique_keys)

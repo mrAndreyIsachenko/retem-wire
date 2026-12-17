@@ -35,6 +35,10 @@ Requires Python 3.10+ (`0` third-party packages — starts in `<100ms` via `uvx`
 # Start local L7 Guard & FinOps Proxy on port 8787
 export OPENROUTER_API_KEY="sk-or-v1-..."
 uvx --from retem-wire retem serve --port 8787 --enforce-egress-guard
+
+# Local SGLang / vLLM / llama-server Overthink Circuit-Breaker (cuts runaway <think> loops cleanly):
+uvx --from retem-wire retem serve --port 8787 --upstream-mode sglang \
+  --upstream-url http://127.0.0.1:30000/v1 --max-think-tokens 768
 # (or directly from GitHub before PyPI sync: uvx --from git+https://github.com/mrAndreyIsachenko/retem-wire retem serve --port 8787)
 ```
 

@@ -233,7 +233,7 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
                            upstream_mode: str = "openrouter",
                            fallback_teacher_model: str | None = None,
                            allow_escalation: bool = True) -> bytes:
-    if upstream_mode not in ("openrouter", "vllm", "openai", "llamacpp"):
+    if upstream_mode not in ("openrouter", "vllm", "sglang", "openai", "llamacpp"):
         raise ValueError(f"unsupported upstream_mode: {upstream_mode!r}")
     if not body or not path.rstrip('/').endswith(('/chat/completions', '/responses')):
         return body
@@ -321,11 +321,11 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
     apply_caps = (
         canonical in MODEL_PROVIDER_PREFS
         or (is_tenet_model and upstream_mode == "openrouter")
-        or upstream_mode in ("vllm", "openai", "llamacpp")
+        or upstream_mode in ("vllm", "sglang", "openai", "llamacpp")
         or reasoning_max_tokens is not None
         or fallback_teacher_model is not None
     )
-    local_upstream = upstream_mode in ("vllm", "openai", "llamacpp")
+    local_upstream = upstream_mode in ("vllm", "sglang", "openai", "llamacpp")
     if local_upstream:
         # Local/SML upstreams keep the default reasoning budget; smart-tier
         # reasoning caps only apply to the OpenRouter control-plane path.
@@ -378,6 +378,32 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
                   and payload['reasoning'].get('enabled') is not False):
                 payload['reasoning'] = {**payload['reasoning'], 'max_tokens': rmax}
                 changed = True
+        if local_upstream and reasoning_max_tokens is not None:
+            if reasoning_max_tokens == 0:
+                if upstream_mode in ("vllm", "sglang", "llamacpp"):
+                    ctk = payload.get('chat_template_kwargs')
+                    payload['chat_template_kwargs'] = {
+                        **(ctk if isinstance(ctk, dict) else {}),
+                        'enable_thinking': False,
+                        'thinking': False,
+                    }
+                    changed = True
+                    if upstream_mode == "llamacpp":
+                        payload.setdefault('reasoning_budget', 0)
+            elif reasoning_max_tokens > 0:
+                ctk = payload.get('chat_template_kwargs')
+                ctk = dict(ctk) if isinstance(ctk, dict) else {}
+                if upstream_mode in ("vllm", "sglang"):
+                    ctk['thinking_budget'] = reasoning_max_tokens
+                    if reasoning_max_tokens <= 1024 and 'thinking_level' not in ctk:
+                        ctk['thinking_level'] = 'low'
+                    payload['chat_template_kwargs'] = ctk
+                    changed = True
+                elif upstream_mode == "llamacpp":
+                    payload.setdefault('reasoning_budget', reasoning_max_tokens)
+                    ctk['thinking_budget'] = reasoning_max_tokens
+                    payload['chat_template_kwargs'] = ctk
+                    changed = True
         mcap = caps.get('max_tokens_cap')
         if mcap:
             cur_max = payload.get('max_tokens')

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "retem-wire"
-version = "0.3.0"
+version = "0.3.1"
 description = "Zero-dependency L7 Guard Proxy, Transactional Sandbox & FinOps Control Plane for Coding Agents (OpenCode, Cline, Roo Code, Aider, Codex)."
 readme = "README.md"
 license = {text = "MIT"}

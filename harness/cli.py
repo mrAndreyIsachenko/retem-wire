@@ -329,6 +329,7 @@ def _run_serve(args: argparse.Namespace) -> int:
         max_context_tokens=args.max_context_tokens,
         sml_results_dir=args.sml_results_dir,
         max_steps=getattr(args, 'max_steps', None),
+        max_think_tokens=args.max_think_tokens,
     ) as proxy:
         proxy_ref[0] = proxy
         info = {"base_url": proxy.base_url, "upstream_url": args.upstream_url}
@@ -1125,9 +1126,15 @@ def _build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--default-model", default=None, help="fallback model ID")
     serve.add_argument(
         "--upstream-mode",
-        choices=("openrouter", "vllm", "openai"),
+        choices=("openrouter", "vllm", "sglang", "llamacpp", "openai"),
         default="openrouter",
         help="upstream routing mode (default: %(default)s)",
+    )
+    serve.add_argument(
+        "--max-think-tokens",
+        type=int,
+        default=None,
+        help="optional cap on reasoning/ thinking tokens per turn (trips live SSE overthink circuit-breaker; 0 disables thinking)",
     )
     serve.add_argument(
         "--fallback-teacher-model",
