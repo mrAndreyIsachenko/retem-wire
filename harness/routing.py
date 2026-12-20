@@ -49,7 +49,7 @@ def canonicalize_provider_slug(provider: str) -> str:
     return re.sub(r'[\s._]+', '-', name.lower()).strip('-')
 
 
-DEFAULT_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+DEFAULT_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1214'
 TEACHER_MODELS = {
     'qwen/qwen3-coder',
     'moonshotai/kimi-k2.5',
@@ -58,13 +58,14 @@ TEACHER_MODELS = {
 }
 CODEX_MINI_MODEL = 'openrouter/openai/gpt-5.1-codex-mini'
 DEEPSEEK_PRO_MODEL = 'openrouter/deepseek/deepseek-v4-pro-0813'
-DEFAULT_REPAIR_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+DEFAULT_REPAIR_MODEL = 'openrouter/deepseek/deepseek-v4.1-flash-1214'
 SMART_MODEL = 'openrouter/z-ai/glm-5.3'
 DEFAULT_DIFF_CRITIC_MODEL = DEFAULT_REPAIR_MODEL
 MODELS = {
     DEFAULT_MODEL,
     'openrouter/z-ai/glm-5.3-flash',
     'openrouter/z-ai/glm-5.1',
+    'openrouter/deepseek/deepseek-v4.1-flash-1214',
     'openrouter/deepseek/deepseek-v4.1-flash-1017',
     DEEPSEEK_PRO_MODEL,
     CODEX_MINI_MODEL,
@@ -113,6 +114,7 @@ GLM_53_FLASHX_PROVIDER_ROUTING = {
 MODEL_PROVIDER_PREFS = {
     'openrouter/z-ai/glm-5.3-flash': GLM_53_FLASH_PROVIDER_ROUTING,
     'openrouter/z-ai/glm-5.1': GLM_51_PROVIDER_ROUTING,
+    'openrouter/deepseek/deepseek-v4.1-flash-1214': FP8_PROVIDER_ROUTING,
     'openrouter/deepseek/deepseek-v4.1-flash-1017': FP8_PROVIDER_ROUTING,
     DEEPSEEK_PRO_MODEL: FP8_PROVIDER_ROUTING,
     CODEX_MINI_MODEL: GPT_51_CODEX_MINI_PROVIDER_ROUTING,
@@ -140,6 +142,10 @@ DEFAULT_MAX_TOKENS_CAP = 8192
 GLM_51_MAX_TOKENS_CAP = SMART_MAX_TOKENS_CAP
 MODEL_REQUEST_CAPS = {
     'openrouter/z-ai/glm-5.3-flash': {
+        'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
+        'max_tokens_cap': DEFAULT_MAX_TOKENS_CAP,
+    },
+    'openrouter/deepseek/deepseek-v4.1-flash-1214': {
         'reasoning_max_tokens': DEFAULT_REASONING_MAX_TOKENS,
         'max_tokens_cap': DEFAULT_MAX_TOKENS_CAP,
     },
@@ -463,7 +469,7 @@ def _model_uses_ordered_routing(model: str | None) -> bool:
     """True iff ``model`` routes via an explicit provider order.
 
     Throughput-sorted models (no explicit ``order`` list, e.g.
-    deepseek-v4.1-flash-1017) must never keep a sticky provider across
+    deepseek-v4.1-flash-1214) must never keep a sticky provider across
     tasks or processes.
     """
     if model is None or not isinstance(model, str) or not model.strip():

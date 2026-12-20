@@ -76,7 +76,7 @@ from harness.sandbox import (GuardError, _PYTEST_PROBE_CACHE,
 from harness.telemetry import OPENINFERENCE_SPAN_KINDS, HarnessTracer, format_trace_tree
 
 GLM = 'openrouter/z-ai/glm-5.3-flash'
-DEEPSEEK = 'openrouter/deepseek/deepseek-v4.1-flash-1017'
+DEEPSEEK = 'openrouter/deepseek/deepseek-v4.1-flash-1214'
 
 
 def _scripted_upstream(steps):
@@ -10083,6 +10083,8 @@ class H81EgressTests(unittest.TestCase):
                                      SMART_TIER_MODELS)
         self.assertEqual(SMART_MODEL, 'openrouter/z-ai/glm-5.3')
         self.assertIn(CODEX_MINI_MODEL, SMART_TIER_MODELS)
+        self.assertEqual(MODEL_PROVIDER_PREFS['openrouter/deepseek/deepseek-v4.1-flash-1214'],
+                         FP8_PROVIDER_ROUTING)
         self.assertEqual(MODEL_PROVIDER_PREFS['openrouter/deepseek/deepseek-v4.1-flash-1017'],
                          FP8_PROVIDER_ROUTING)
 

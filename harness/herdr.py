@@ -1032,9 +1032,9 @@ def herdr_run_action(
             return {"status": "error", "action": action, "reason": "unreadable task.json: %s" % exc}
         resolved_model = None
         if action == "escalate":
-            from harness.routing import select_escalated_model
+            from harness.routing import DEFAULT_MODEL, select_escalated_model
 
-            fallback = model or "openrouter/deepseek/deepseek-v4.1-flash-1017"
+            fallback = model or DEFAULT_MODEL
             task["model"] = (
                 model
                 or select_escalated_model(
