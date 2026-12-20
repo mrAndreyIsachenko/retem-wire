@@ -10,9 +10,9 @@ authors:
     orcid: "https://orcid.org/0009-0008-0461-4954"
 repository-code: "https://github.com/mrAndreyIsachenko/retem-wire"
 url: "https://tenet-lab.org"
-license: Apache-2.0
-version: 0.3.1
-date-released: "2026-12-17"
+license: MIT
+version: 0.4.0
+date-released: "2026-12-20"
 references:
   - type: software
     title: "Tenet Lab Software Archive"
@@ -21,6 +21,13 @@ references:
         family-names: Isachenko
     year: 2026
     doi: "10.5281/zenodo.24705757"
+  - type: report
+    title: "Lancet & Strata: Subspace Surgery, MTP Synchronization, and CKA-GGUF Quantization"
+    authors:
+      - given-names: Andrey
+        family-names: Isachenko
+    year: 2026
+    doi: "10.5281/zenodo.24845085"
   - type: report
     title: "Tenet Audit & SecGym: Subspace-Safe RLVR, Paired-SAFE Abstention, and Streaming MoE Compaction for Air-Gapped Vulnerability Patching"
     authors:
