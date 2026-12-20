@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "retem-wire: L7 SSE Guard Proxy, Transactional Agent Runtime, and Pod Shepherd"
+message: "If you use retem-wire in research, security auditing, or agent evaluation, please cite this software and the companion Tenet Lab preprints."
+type: software
+authors:
+  - given-names: Andrey
+    family-names: Isachenko
+    alias: mr-andrey-isachenko
+    affiliation: Tenet Lab
+    orcid: "https://orcid.org/0009-0008-0461-4954"
+repository-code: "https://github.com/mrAndreyIsachenko/retem-wire"
+url: "https://tenet-lab.org"
+license: Apache-2.0
+version: 0.3.1
+date-released: "2026-12-17"
+references:
+  - type: software
+    title: "Tenet Lab Software Archive"
+    authors:
+      - given-names: Andrey
+        family-names: Isachenko
+    year: 2026
+    doi: "10.5281/zenodo.24705757"
+  - type: report
+    title: "Tenet Audit & SecGym: Subspace-Safe RLVR, Paired-SAFE Abstention, and Streaming MoE Compaction for Air-Gapped Vulnerability Patching"
+    authors:
+      - given-names: Andrey
+        family-names: Isachenko
+    year: 2026
+    doi: "10.5281/zenodo.24945467"
