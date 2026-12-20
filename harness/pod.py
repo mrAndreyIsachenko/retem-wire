@@ -33,6 +33,37 @@ EXIT_HOST_STOPPED = 125
 # Worker exit codes that must never be retried (argparse usage / EX_CONFIG).
 DETERMINISTIC_EXIT_CODES = (2, 78)
 
+POD_PROFILES: dict[str, dict[str, object]] = {
+    'gpu-foundry': {
+        'forbid_gpu': False,
+        'require_gpu': True,
+        'require_hf_token': True,
+        'default_stagger_vram_mib': 6144,
+    },
+    'cpu-bounty': {
+        'forbid_gpu': True,
+        'require_gpu': False,
+        'require_hf_token': False,
+        'default_stagger_vram_mib': 0,
+    },
+}
+
+
+def resolve_pod_profile(profile: str = 'gpu-foundry') -> dict[str, object]:
+    """Return the pod profile configuration or raise ``ValueError``."""
+    if profile not in POD_PROFILES:
+        raise ValueError(f'unknown pod profile: {profile!r}')
+    return POD_PROFILES[profile]
+
+
+def check_forbid_gpu(host: str) -> tuple[bool, str]:
+    """Verify a CPU-only pod has no GPUs (unless overridden by env)."""
+    res = _ssh(host, 'nvidia-smi -L 2>/dev/null || true', check=False, timeout=20)
+    out = (res.stdout or '').strip()
+    if 'GPU ' in out and os.environ.get('BOUNTY_ALLOW_GPU_HUNT') != '1':
+        return (False, out)
+    return (True, out)
+
 
 def _parse_max_gpu_util(gpu_meta: str) -> int | None:
     """Return max GPU utilization (%) across ``nvidia-smi`` rows, or ``None``."""
@@ -119,8 +150,51 @@ def _ssh(host: str, command: str, *, check: bool = True,
 
 
 def preflight(host: str, workdir: str, min_free_vram_mib: int = 6144,
-              min_free_ram_mib: int = 8192) -> int:
+              min_free_ram_mib: int = 8192, *,
+              profile: str = 'gpu-foundry') -> int:
     """Check GPUs, free disk and HF_TOKEN on ``host``; return 0 iff all pass."""
+    cfg = resolve_pod_profile(profile)
+    if cfg['forbid_gpu']:
+        cpu_ok, gpu_out = check_forbid_gpu(host)
+        if not cpu_ok:
+            print(f"preflight: forbid_gpu=true violated on profile={profile!r}: {gpu_out}")
+            return DETERMINISTIC_EXIT_CODES[0]
+        print("cpu-only: verified (0 GPUs, forbid_gpu=true)")
+        ok = True
+        try:
+            disk = _ssh(host, "df -BG --output=size,used,avail " + workdir).stdout.strip().splitlines()
+            if len(disk) >= 2:
+                cols = disk[-1].split()
+                print(f"disk[{workdir}]: total={cols[0]} used={cols[1]} avail={cols[2]}")
+            else:
+                ok = False
+                print(f"disk[{workdir}]: df output unavailable")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, IndexError) as exc:
+            ok = False
+            print(f"disk[{workdir}]: df failed: {exc}")
+        try:
+            mem_kib = _ssh(
+                host, "awk '/^MemAvailable:/ {print $2}' /proc/meminfo",
+            ).stdout.strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            mem_kib = ""
+        if mem_kib:
+            try:
+                free_ram_mib = int(mem_kib) // 1024
+                ram_good = free_ram_mib >= min_free_ram_mib
+                ok = ok and ram_good
+                print(f"ram: MemAvailable={free_ram_mib}MiB "
+                      f"{'OK' if ram_good else 'BELOW_MIN(' + str(min_free_ram_mib) + ')'}")
+            except ValueError:
+                print("ram: MemAvailable unavailable (malformed /proc/meminfo)")
+        env_probe = "test -f {d}/.env && echo present || echo missing".format(d=workdir)
+        try:
+            has_env = _ssh(host, env_probe).stdout.strip()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            has_env = "missing"
+        print(f"env: .env {'present' if has_env == 'present' else 'missing'} in {workdir}")
+        print(f"preflight: {'PASS' if ok else 'FAIL'}")
+        return 0 if ok else 1
     ok = True
     try:
         gpu = _ssh(host, GPU_QUERY).stdout.strip()
@@ -323,7 +397,8 @@ def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
                             on_checkpoint: str | None = None,
                             max_retries: int = 2,
                             stall_timeout_sec: int = 1200,
-                            grace_on_error_sec: int = 0) -> str:
+                            grace_on_error_sec: int = 0,
+                            profile: str = 'gpu-foundry') -> str:
     """Render the remote bash supervisor used by :func:`launch`.
 
     The supervisor owns ``results/.pod_status.json`` (atomic ``tmp`` + ``mv``
@@ -332,10 +407,29 @@ def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
     lifecycle: ``RUNNING`` -> ``RETRYING`` (non-terminal) / ``DONE`` /
     ``ERROR`` / ``LEASE_GRACE``.
     """
+    cfg = resolve_pod_profile(profile)
+    forbid_gpu = bool(cfg['forbid_gpu'])
     worker = " ".join(shlex.quote(part) for part in worker_cmd)
     marker_re = "|".join(ENGINE_MARKERS)
     checkpoint_hook = on_checkpoint or "true"
     max_attempts = max_retries + 1
+    if forbid_gpu or stagger_vram_mib <= 0:
+        stagger_block = ""
+        maxutil_block = "MAXUTIL=0"
+    else:
+        stagger_block = f"""i=0
+while [ $i -lt 60 ]; do
+  free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
+  if [ -z "$free" ]; then break; fi
+  if [ "$free" -ge {stagger_vram_mib} ]; then break; fi
+  if grep -qE '{marker_re}' results/vllm.log 2>/dev/null; then break; fi
+  sleep 10
+  i=$((i + 1))
+done
+"""
+        maxutil_block = ('MAXUTIL=$(nvidia-smi --query-gpu=utilization.gpu '
+                         '--format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)\n'
+                         '      MAXUTIL=${MAXUTIL:-0}')
     return f"""cd {shlex.quote(workdir)} || exit 1
 export PYTHONUNBUFFERED=1 UV_NO_SYNC=1 SKIP_UV_SYNC=1
 mkdir -p results results/logs
@@ -385,16 +479,7 @@ terminal_error() {{
 }}
 # Staggered start: wait until a peer engine has sized its KV cache or free VRAM
 # is high enough for this worker.
-i=0
-while [ $i -lt 60 ]; do
-  free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
-  if [ -z "$free" ]; then break; fi
-  if [ "$free" -ge {stagger_vram_mib} ]; then break; fi
-  if grep -qE '{marker_re}' results/vllm.log 2>/dev/null; then break; fi
-  sleep 10
-  i=$((i + 1))
-done
-retries=0
+{stagger_block}retries=0
 while true; do
   ATTEMPT=$((retries + 1))
   LAST_PROGRESS_EPOCH=$(date +%s)
@@ -418,8 +503,7 @@ while true; do
     fi
     if [ "{stall_timeout_sec}" -gt 0 ] 2>/dev/null; then
       AGE=$(( $(date +%s) - LAST_PROGRESS_EPOCH ))
-      MAXUTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
-      MAXUTIL=${{MAXUTIL:-0}}
+      {maxutil_block}
       if [ "$AGE" -ge {stall_timeout_sec} ] && [ "$MAXUTIL" -lt 2 ]; then
         {{
           printf '\\n[supervisor] STALL DETECTED at %s (no log progress for %ds, gpu_util=%s%%)\\n' "$(date -u +%FT%TZ)" "$AGE" "$MAXUTIL"
@@ -468,24 +552,35 @@ done
 def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
            stagger_vram_mib: int = 6144, on_checkpoint: str | None = None,
            max_retries: int = 2, stall_timeout_sec: int = 1200,
-           grace_on_error_sec: int = 0) -> int:
+           grace_on_error_sec: int = 0,
+           profile: str = 'gpu-foundry') -> int:
     """Launch a supervised worker in tmux on the pod with VRAM stagger gating."""
+    cfg = resolve_pod_profile(profile)
     if not worker_cmd:
         print("pod launch: empty worker command")
         return 1
 
-    free = _free_vram_mib(host)
-    if free is not None and free < stagger_vram_mib:
-        print(f"pod launch: free VRAM {free}MiB < {stagger_vram_mib}MiB; "
-              f"supervisor will stagger until ready")
+    effective_stagger = stagger_vram_mib
+    if cfg['forbid_gpu']:
+        cpu_ok, gpu_out = check_forbid_gpu(host)
+        if not cpu_ok:
+            print(f"pod launch: forbid_gpu=true violated on profile={profile!r}: {gpu_out}")
+            return DETERMINISTIC_EXIT_CODES[0]
+        effective_stagger = 0
+    else:
+        free = _free_vram_mib(host)
+        if free is not None and free < stagger_vram_mib:
+            print(f"pod launch: free VRAM {free}MiB < {stagger_vram_mib}MiB; "
+                  f"supervisor will stagger until ready")
 
     script = build_supervisor_script(
         workdir, worker_cmd,
-        stagger_vram_mib=stagger_vram_mib,
+        stagger_vram_mib=effective_stagger,
         on_checkpoint=on_checkpoint,
         max_retries=max_retries,
         stall_timeout_sec=stall_timeout_sec,
         grace_on_error_sec=grace_on_error_sec,
+        profile=profile,
     )
     quoted_session = shlex.quote(session)
     launch_cmd = (
@@ -498,7 +593,7 @@ def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
         print(f"pod launch: tmux session failed: {exc}")
         return 1
     print(f"pod launch: session {session!r} started on {host} in {workdir} "
-          f"(stagger {stagger_vram_mib}MiB, retries {max_retries})", flush=True)
+          f"(stagger {effective_stagger}MiB, retries {max_retries})", flush=True)
     if on_checkpoint:
         print(f"pod launch: on-checkpoint hook: {on_checkpoint}", flush=True)
     return 0
@@ -541,7 +636,8 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
          max_unreachable_polls: int = 4, max_idle_gpu_sec: int = 0,
          min_gpu_util: int = 5, session: str | None = None,
          stop_sync_daemon: bool = False, abort_on_timeout: bool = False,
-         on_finish_cmd: str | None = None) -> int:
+         on_finish_cmd: str | None = None,
+         profile: str = 'gpu-foundry') -> int:
     """Blocking status monitor for a launched run (Nebius lifecycle v2).
 
     Exit codes: 0 = DONE, 1 = ERROR / LEASE_GRACE / STALLED (or timeout when
@@ -555,6 +651,7 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
     min_gpu_util`` with no ``log_bytes`` growth across >= 2 polls reaching
     ``max_idle_gpu_sec``) aborts the remote session as ``STALLED``.
     """
+    cfg = resolve_pod_profile(profile)
     deadline = time.monotonic() + max_wait_sec
 
     def _finalize(final_status: str, exit_code: int, *, do_sync: bool) -> int:
@@ -579,8 +676,10 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
     probe_cmd = (
         f"cat {wdir_q}/{STATUS_FILE} 2>/dev/null; "
         f"printf '\\n__HARNESS_META__\\n'; "
-        f"nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
-        f"--format=csv,noheader,nounits 2>/dev/null | head -4 | paste -sd ';' -; "
+        + ("true; " if cfg['forbid_gpu'] else
+           f"nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "
+           f"--format=csv,noheader,nounits 2>/dev/null | head -4 | paste -sd ';' -; ")
+        +
         f"printf '\\n__HARNESS_TAIL__\\n'; "
         f"LIVE_EVAL=$(ls -t {wdir_q}/results/external_evals/*/raw/*/lm_eval_live.log "
         f"{wdir_q}/results/external_evals/*/raw/*/*/lm_eval_live.log 2>/dev/null | head -1); "

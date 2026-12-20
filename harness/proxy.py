@@ -1945,6 +1945,15 @@ class _OpenRouterProxyHandler(http.server.BaseHTTPRequestHandler):
                     _record_healthy_sticky(degraded_provider[0])
         except urllib.error.HTTPError as exc:
             err_body = exc.read() if exc.fp else b''
+            if exc.code == 402:
+                with self.server._lock:
+                    blocked_item = {'time': time.time(), 'reason': 'upstream_payment_required_402', 'path': self.path}
+                    if task_id is not None:
+                        blocked_item['task_id'] = task_id
+                    self.server._blocked.append(blocked_item)
+                    if self.server._blocked_reason is None:
+                        self.server._blocked_reason = 'upstream_payment_required_402'
+                self.server.stop_event.set()
             if exc.code == 429 or exc.code >= 500:
                 _mark_degraded(exc.headers.get('X-OpenRouter-Provider') or _provider_from_body(err_body) or degraded_provider[0])
             if entry is not None:
