@@ -197,7 +197,7 @@ def _run_stats(args: argparse.Namespace) -> int:
             f"Backfilled repair lessons: {len(added)}"
             + (" (dry-run)" if getattr(args, "dry_run", False) else "")
         )
-    print(format_state_stats_markdown(args.state_dir, days=days))
+    print(format_state_stats_markdown(args.state_dir, days=days, by_tag=getattr(args, "by_tag", False)))
     if getattr(args, "insights", False):
         print("\n" + format_state_insights_markdown(args.state_dir, days=days))
     return 0
@@ -853,9 +853,12 @@ def _parse_paths(raw: str | None) -> tuple[str, ...]:
 
 def _run_pod_preflight(args: argparse.Namespace) -> int:
     pod = _pod_module()
+    profile = getattr(args, "sub_profile", None) or getattr(args, "profile", None) or "gpu-foundry"
+    kwargs = {"profile": profile} if profile != "gpu-foundry" else {}
     return pod.preflight(args.host, args.workdir,
                          min_free_vram_mib=args.min_free_vram_mib,
-                         min_free_ram_mib=args.min_free_ram_mib)
+                         min_free_ram_mib=args.min_free_ram_mib,
+                         **kwargs)
 
 
 def _run_pod_sync(args: argparse.Namespace) -> int:
@@ -878,11 +881,14 @@ def _run_pod_launch(args: argparse.Namespace) -> int:
     worker = list(args.worker_cmd or [])
     if worker and worker[0] == "--":
         worker = worker[1:]
+    profile = getattr(args, "sub_profile", None) or getattr(args, "profile", None) or "gpu-foundry"
+    kwargs = {"profile": profile} if profile != "gpu-foundry" else {}
     return pod.launch(
         args.host,
         args.workdir,
         args.session,
         worker,
+        **kwargs,
         stagger_vram_mib=args.stagger_vram_mib,
         on_checkpoint=args.on_checkpoint,
         max_retries=args.max_retries,
@@ -893,9 +899,12 @@ def _run_pod_launch(args: argparse.Namespace) -> int:
 
 def _run_pod_wait(args: argparse.Namespace) -> int:
     pod = _pod_module()
+    profile = getattr(args, "sub_profile", None) or getattr(args, "profile", None) or "gpu-foundry"
+    kwargs = {"profile": profile} if profile != "gpu-foundry" else {}
     return pod.wait(
         args.host,
         args.workdir,
+        **kwargs,
         max_wait_sec=args.max_wait_sec,
         poll_interval_sec=args.poll_interval_sec,
         local_dir=args.local_dir,
@@ -1031,6 +1040,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="harness",
         description="Harness toolkit: file preflight, skeletons, benchmark reports.",
+        epilog="Part of the Sator Square CLI suite: meter-scan · retem-wire · tenet-lab · ereme-box · edere-eval",
     )
     subparsers = parser.add_subparsers(dest="command", metavar="command")
 
@@ -1064,6 +1074,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="only include runs from the last N days",
+    )
+    stats.add_argument(
+        "--by-tag",
+        action="store_true",
+        help="group run metrics and OpenRouter FinOps spend by tag instead of model",
     )
     stats.add_argument(
         "--insights",
@@ -1307,6 +1322,10 @@ def _build_parser() -> argparse.ArgumentParser:
     export_dataset.set_defaults(handler=_run_export_dataset)
 
     pod = subparsers.add_parser("pod", help="cloud GPU pod orchestration over SSH")
+    pod.add_argument(
+        "--profile", choices=("gpu-foundry", "cpu-bounty"), default="gpu-foundry",
+        help="pod profile (default: %(default)s)",
+    )
     pod_sub = pod.add_subparsers(dest="pod_command", metavar="pod_command")
 
     pod_preflight = pod_sub.add_parser("preflight", help="check GPU/VRAM/disk/HF_TOKEN on a pod")
@@ -1319,6 +1338,10 @@ def _build_parser() -> argparse.ArgumentParser:
     pod_preflight.add_argument(
         "--min-free-ram-mib", type=int, default=8192,
         help="minimum MemAvailable system RAM in MiB (default: %(default)s)",
+    )
+    pod_preflight.add_argument(
+        "--profile", dest="sub_profile", choices=("gpu-foundry", "cpu-bounty"), default=None,
+        help="pod profile (default: gpu-foundry)",
     )
     pod_preflight.set_defaults(handler=_run_pod_preflight)
 
@@ -1369,6 +1392,10 @@ def _build_parser() -> argparse.ArgumentParser:
              "(default: %(default)s)",
     )
     pod_launch.add_argument(
+        "--profile", dest="sub_profile", choices=("gpu-foundry", "cpu-bounty"), default=None,
+        help="pod profile (default: gpu-foundry)",
+    )
+    pod_launch.add_argument(
         "worker_cmd", nargs="*", metavar="worker_cmd",
         help="worker command to run on the pod (after --)",
     )
@@ -1412,6 +1439,10 @@ def _build_parser() -> argparse.ArgumentParser:
     pod_wait.add_argument(
         "--on-finish-cmd", default=None,
         help="local shell command executed on terminal exit (HARNESS_POD_* env vars)",
+    )
+    pod_wait.add_argument(
+        "--profile", dest="sub_profile", choices=("gpu-foundry", "cpu-bounty"), default=None,
+        help="pod profile (default: gpu-foundry)",
     )
     pod_wait.set_defaults(handler=_run_pod_wait)
 
@@ -1662,7 +1693,56 @@ def _build_parser() -> argparse.ArgumentParser:
     gc_cmd.add_argument('--json', action='store_true')
     gc_cmd.set_defaults(handler=_run_gc)
 
+    scout_cmd = subparsers.add_parser(
+        'scout',
+        help='Read-only multi-turn scout and anti-skimming packet verifier.',
+    )
+    scout_cmd.add_argument('--repo', default='.')
+    scout_cmd.add_argument('--file', action='append', default=[], dest='files')
+    scout_cmd.add_argument('--verify-packet', default=None)
+    scout_cmd.add_argument('--queries-file', default=None)
+    scout_cmd.add_argument('--no-fast-safe', action='store_true')
+    scout_cmd.add_argument('--upstream-url', default=None)
+    scout_cmd.add_argument('--model', default=None)
+    scout_cmd.add_argument('--max-rounds', type=int, default=3)
+    scout_cmd.add_argument('--json', action='store_true')
+    scout_cmd.set_defaults(handler=_run_scout)
+
     return parser
+
+
+def _run_scout(args: argparse.Namespace) -> int:
+    try:
+        scout = importlib.import_module("harness.scout")
+        queries = None
+        if getattr(args, "queries_file", None):
+            with open(args.queries_file, "r", encoding="utf-8") as handle:
+                queries = json.load(handle)
+            if isinstance(queries, dict):
+                queries = queries.get("queries")
+        res = scout.run_scout(
+            Path(args.repo),
+            list(getattr(args, "files", None) or []),
+            verify_packet_path=Path(args.verify_packet) if getattr(args, "verify_packet", None) else None,
+            fast_safe=not getattr(args, "no_fast_safe", False),
+            queries_json=queries,
+            upstream_url=getattr(args, "upstream_url", None),
+            model=getattr(args, "model", None),
+            max_rounds=getattr(args, "max_rounds", 3),
+        )
+    except (ValueError, OSError) as exc:
+        print(f"scout: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, sort_keys=True, default=str))
+    else:
+        print(f"scout: verdict={res.get('verdict', 'UNKNOWN')} passed={res.get('passed', True)} "
+              f"cost_usd={res.get('cost_usd', 0.0):.4f}")
+        if res.get("missing_files"):
+            print("missing_files: " + ", ".join(res["missing_files"]))
+        if res.get("tail_quote_errors"):
+            print("tail_quote_errors:\n  " + "\n  ".join(res["tail_quote_errors"]))
+    return 0 if res.get("passed", True) else 1
 
 
 def main(argv: list[str] | None = None) -> int:

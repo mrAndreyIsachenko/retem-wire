@@ -444,8 +444,54 @@ def scan_state_runs(
             continue
         if _is_ephemeral_test_run(result):
             continue
-        runs.append(summarize_run(result, _load_proxy_summary(run_dir / "requests.json")))
+        summary = summarize_run(result, _load_proxy_summary(run_dir / "requests.json"))
+        task_json = None
+        task_path = run_dir / "task.json"
+        if task_path.is_file():
+            try:
+                with task_path.open("r", encoding="utf-8") as handle:
+                    loaded = json.load(handle)
+                if isinstance(loaded, dict):
+                    task_json = loaded
+            except (OSError, ValueError):
+                task_json = None
+        summary["tags"] = _extract_run_tags(result, task_json)
+        runs.append(summary)
     return runs
+
+
+def _extract_run_tags(result: dict, task_payload: dict | None = None) -> list[str]:
+    """Return explicit run tags, falling back to ['untagged']."""
+    tags: list[str] = []
+    for source in (result or {}, task_payload or {}):
+        for key in ("tags", "tag"):
+            value = source.get(key)
+            if value is None:
+                continue
+            if isinstance(value, str):
+                for part in value.split(","):
+                    part = part.strip()
+                    if part and part not in tags:
+                        tags.append(part)
+            elif isinstance(value, (list, tuple, set)):
+                for item in value:
+                    item = str(item).strip()
+                    if item and item not in tags:
+                        tags.append(item)
+    if not tags:
+        for source in (result or {}, task_payload or {}):
+            tid = str(source.get("task_id") or "").strip()
+            if not tid:
+                continue
+            m = re.match(r"^\[([a-z0-9_-]+)\]", tid, re.I)
+            if m:
+                tags.append(m.group(1).lower())
+                break
+            m2 = re.match(r"^tag:([a-z0-9_-]+)", tid, re.I)
+            if m2:
+                tags.append(m2.group(1).lower())
+                break
+    return tags or ["untagged"]
 
 
 def format_state_stats_markdown(
@@ -453,6 +499,7 @@ def format_state_stats_markdown(
     *,
     days: int | None = None,
     now: float | None = None,
+    by_tag: bool = False,
 ) -> str:
     """Render a Markdown stats table for runs in a live state directory.
 
@@ -465,8 +512,14 @@ def format_state_stats_markdown(
         return "No runs found."
 
     groups: dict[str, list[dict]] = {}
-    for run in runs:
-        groups.setdefault(str(run.get("model") or "unknown"), []).append(run)
+    if by_tag:
+        for run in runs:
+            tags = run.get("tags") or ([run["tag"]] if run.get("tag") else ["untagged"])
+            for tag in tags:
+                groups.setdefault(str(tag), []).append(run)
+    else:
+        for run in runs:
+            groups.setdefault(str(run.get("model") or "unknown"), []).append(run)
 
     def _row(label: str, group_runs: list[dict]) -> str:
         agg = aggregate_benchmark_runs(group_runs)
@@ -477,6 +530,18 @@ def format_state_stats_markdown(
             f"| {agg['total_cost_usd']:.4f} | {blocked_total} "
             f"| {agg['micro_repair_count']} |"
         )
+
+    if by_tag:
+        lines = [
+            "# Live State Directory Stats (by Tag)",
+            "",
+            "| Tag | Runs | Pass@1 (%) | Median Steps | Median Cost (USD) "
+            "| Total Cost (USD) | Blocked Requests | Auto-Repairs |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        lines.extend(_row(tag, groups[tag]) for tag in sorted(groups))
+        lines.append(_row("ALL", runs))
+        return "\n".join(lines)
 
     lines = [
         "# Live State Directory Stats",
