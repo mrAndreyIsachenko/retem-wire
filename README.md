@@ -39,7 +39,15 @@ uvx --from retem-wire retem serve --port 8787 --enforce-egress-guard
 # Local SGLang / vLLM / llama-server Overthink Circuit-Breaker (cuts runaway <think> loops cleanly):
 uvx --from retem-wire retem serve --port 8787 --upstream-mode sglang \
   --upstream-url http://127.0.0.1:30000/v1 --max-think-tokens 768
-# (or directly from GitHub before PyPI sync: uvx --from git+https://github.com/mrAndreyIsachenko/retem-wire retem serve --port 8787)
+
+# CPU-only Bounty Pod Profile (enforces forbid_gpu=true with deterministic exit 2 if any GPU is present):
+uvx --from retem-wire retem pod --profile cpu-bounty preflight --host ubuntu@<cpu-vm> --workdir /workspace
+
+# Read-only Multi-Turn Scout & Anti-Skimming Packet Verifier ($0.00 fast-SAFE + bottom-50% tail_proof_quotes):
+uvx --from retem-wire retem scout --repo . --file src/auth.py --verify-packet audit_packet.json --json
+
+# Unified OpenRouter FinOps Attribution by Workload Tag (+ automatic HTTP 402 & reasoning.effort normalization):
+uvx --from retem-wire retem stats --by-tag --days 7
 ```
 
 Point **any** OpenAI- or Anthropic-compatible coding agent (`Claude Code`, `OpenCode`, `Aider`, `Cline`, `Roo Code`, `Codex CLI`) at `http://127.0.0.1:8787`:
