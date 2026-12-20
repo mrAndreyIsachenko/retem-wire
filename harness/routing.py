@@ -234,6 +234,60 @@ def select_escalated_model(
     return current_model
 
 
+_EFFORT_TO_CANONICAL = {
+    'minimal': 'low',
+    'low': 'low',
+    'medium': 'medium',
+    'high': 'high',
+    'xhigh': 'high',
+}
+_EFFORT_LOCAL_BUDGET = {'low': 512, 'medium': 1536, 'high': 4096}
+
+
+def normalize_reasoning_effort(payload: dict, *, local_upstream: bool = False,
+                               upstream_mode: str = 'openrouter') -> bool:
+    """Normalize ``reasoning_effort`` / ``reasoning.effort`` for the upstream."""
+    changed = False
+    top_effort = payload.pop('reasoning_effort', None)
+    if top_effort is not None:
+        changed = True
+    r_obj = payload.get('reasoning')
+    nested_effort = r_obj.get('effort') if isinstance(r_obj, dict) else None
+    raw_effort = nested_effort if nested_effort is not None else top_effort
+    if raw_effort is None or not isinstance(raw_effort, str) or not raw_effort.strip():
+        return changed
+    eff = raw_effort.strip().lower()
+    if eff in ('none', 'off', 'disable', 'disabled'):
+        new_r = {**(r_obj if isinstance(r_obj, dict) else {}), 'enabled': False}
+        new_r.pop('effort', None)
+        new_r.pop('max_tokens', None)
+        payload['reasoning'] = new_r
+        if local_upstream and upstream_mode in ('vllm', 'sglang', 'llamacpp'):
+            ctk = payload.get('chat_template_kwargs')
+            payload['chat_template_kwargs'] = {
+                **(ctk if isinstance(ctk, dict) else {}),
+                'enable_thinking': False,
+                'thinking': False,
+            }
+            if upstream_mode == 'llamacpp':
+                payload.setdefault('reasoning_budget', 0)
+        return True
+    if eff in _EFFORT_TO_CANONICAL:
+        canon = _EFFORT_TO_CANONICAL[eff]
+        if local_upstream and upstream_mode in ('vllm', 'sglang', 'llamacpp'):
+            payload['reasoning'] = {'max_tokens': _EFFORT_LOCAL_BUDGET[canon]}
+            if upstream_mode == 'llamacpp':
+                payload.setdefault('reasoning_budget', _EFFORT_LOCAL_BUDGET[canon])
+            changed = True
+        else:
+            new_r = {**(r_obj if isinstance(r_obj, dict) else {}), 'effort': canon}
+            new_r.pop('max_tokens', None)
+            if new_r != r_obj:
+                payload['reasoning'] = new_r
+                changed = True
+    return changed
+
+
 def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reasoning_max_tokens=None,
                            degraded_providers=None, sticky_provider=None,
                            upstream_mode: str = "openrouter",
@@ -324,6 +378,10 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
         if payload.get('provider') != desired_provider:
             payload['provider'] = desired_provider
             changed = True
+    local_upstream = upstream_mode in ("vllm", "sglang", "openai", "llamacpp")
+    if normalize_reasoning_effort(payload, local_upstream=local_upstream,
+                                  upstream_mode=upstream_mode):
+        changed = True
     apply_caps = (
         canonical in MODEL_PROVIDER_PREFS
         or (is_tenet_model and upstream_mode == "openrouter")
@@ -331,7 +389,6 @@ def apply_provider_routing(body, path, *, default_model=None, turn_index=1, reas
         or reasoning_max_tokens is not None
         or fallback_teacher_model is not None
     )
-    local_upstream = upstream_mode in ("vllm", "sglang", "openai", "llamacpp")
     if local_upstream:
         # Local/SML upstreams keep the default reasoning budget; smart-tier
         # reasoning caps only apply to the OpenRouter control-plane path.
