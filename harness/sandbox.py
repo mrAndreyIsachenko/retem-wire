@@ -1285,7 +1285,7 @@ def validate_task(raw):
             raise GuardError('invalid_candidate_models')
     if (t['strategy'] == 'best_of_2' or t['auto_escalate']) and t['candidate_models'] is None:
         default_esc = (
-            'openrouter/deepseek/deepseek-v4.1-flash-1017'
+            DEFAULT_MODEL
             if t['model'] == 'openrouter/z-ai/glm-5.3-flash'
             else SMART_MODEL
         )
@@ -5152,7 +5152,7 @@ def run_best_of_2(task_path, *, cli=None, db=None, state=None, upstream_url=None
         task = validate_task(raw_task)
         candidates = task['candidate_models'] or [
             task['model'],
-            task.get('fallback_teacher_model') or 'openrouter/deepseek/deepseek-v4.1-flash-1017',
+            task.get('fallback_teacher_model') or DEFAULT_MODEL,
         ]
 
         def _snapshot():
