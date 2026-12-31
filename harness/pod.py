@@ -600,6 +600,8 @@ while true; do
       LAST_PROGRESS_AT=$(date -u +%FT%TZ)
     fi
     {maxutil_block}
+    kill -0 "$WORKER_PID" 2>/dev/null || break
+    case "$(ps -o stat= -p "$WORKER_PID" 2>/dev/null | tr -d '[:space:]')" in Z*) break ;; esac
     NOW_TICK=$(date +%s)
     DELTA=$((NOW_TICK - LAST_TICK_EPOCH))
     if [ "$DELTA" -lt 0 ]; then DELTA=0; fi

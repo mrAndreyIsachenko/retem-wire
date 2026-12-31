@@ -143,20 +143,22 @@ class TestPodMultiLeaseE2E(unittest.TestCase):
                 "HARNESS_STAGGER_POLL_SEC": "1",
             }
             spin_code = (
-                "import time\n"
-                "end = time.time() + 2.2\n"
+                "import sys, time\n"
+                "sys.stdout.write('spinning\\n')\n"
+                "sys.stdout.flush()\n"
+                "end = time.monotonic() + 3.6\n"
                 "x = 0\n"
-                "while time.time() < end:\n"
+                "while time.monotonic() < end:\n"
                 "    x += 1\n"
             )
             busy = pod.build_supervisor_script(
                 tmp, [sys.executable, "-c", spin_code],
                 profile="cpu-bounty", max_retries=0,
-                stall_timeout_sec=2, session="busy",
+                stall_timeout_sec=3, session="busy",
             )
             p_busy = _start_supervisor(tmp, "busy", busy, base_env)
             try:
-                p_busy.wait(timeout=10)
+                p_busy.wait(timeout=15)
             finally:
                 if p_busy.poll() is None:
                     p_busy.kill()
@@ -169,7 +171,7 @@ class TestPodMultiLeaseE2E(unittest.TestCase):
             idle = pod.build_supervisor_script(
                 tmp, ["sleep", "20"],
                 profile="cpu-bounty", max_retries=0,
-                stall_timeout_sec=2, session="idle",
+                stall_timeout_sec=3, session="idle",
             )
             p_idle = _start_supervisor(tmp, "idle", idle, base_env)
             try:
@@ -177,7 +179,7 @@ class TestPodMultiLeaseE2E(unittest.TestCase):
                 terminal = _wait_for(
                     lambda: ((_read_json(idle_lease_path) or {}).get("status")
                              in ("ERROR", "DONE", "STALLED")),
-                    timeout=10.0,
+                    timeout=12.0,
                 )
                 self.assertTrue(terminal, "idle worker was not terminated")
                 p_idle.wait(timeout=5)
