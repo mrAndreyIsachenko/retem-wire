@@ -5263,7 +5263,7 @@ def compact_stale_reads(
         return (messages, 0)
     recent_floor = len(messages) - max(keep_recent_turns, 0)
 
-    def is_stale_read(call_id: Any, index: int) -> tuple[str, str] | None:
+    def is_stale_read(call_id: Any, index: int) -> str | None:
         mapped = call_map.get(call_id) if isinstance(call_id, str) else None
         if mapped is None:
             return None
