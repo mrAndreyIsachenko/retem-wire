@@ -32,6 +32,7 @@ EXIT_WAIT_TIMEOUT = 124
 EXIT_HOST_STOPPED = 125
 # Worker exit codes that must never be retried (argparse usage / EX_CONFIG).
 DETERMINISTIC_EXIT_CODES = (2, 78)
+USAGE_FILE = "results/.pod_usage.json"
 
 POD_PROFILES: dict[str, dict[str, object]] = {
     'gpu-foundry': {
@@ -82,6 +83,13 @@ def _parse_max_gpu_util(gpu_meta: str) -> int | None:
     return max(values) if values else None
 
 
+def _sanitize_session_name(session: str | None) -> str:
+    """Return a filesystem-safe session name (``default`` when empty)."""
+    if not session:
+        return "default"
+    return "".join(c if (c.isalnum() or c in "_.-") else "_" for c in session)
+
+
 def _abort_remote_session(host: str, workdir: str, *, session: str | None = None,
                           status_label: str = "STALLED") -> None:
     """Best-effort remote cleanup: kill tmux session (if named) and mark status."""
@@ -94,6 +102,13 @@ def _abort_remote_session(host: str, workdir: str, *, session: str | None = None
         f'printf \'{{"status": "{status_label}", "updated_at": "%s"}}\\n\' '
         f'"$(date -u +%FT%TZ)" > {status_q}.tmp && mv -f {status_q}.tmp {status_q}'
     )
+    if session:
+        lease_q = shlex.quote(f"{LEASES_DIR}/{_sanitize_session_name(session)}.json")
+        parts.append(f"mkdir -p {shlex.quote(LEASES_DIR)}")
+        parts.append(
+            f'printf \'{{"status": "{status_label}", "session": "{_sanitize_session_name(session)}", '
+            f'"updated_at": "%s"}}\\n\' "$(date -u +%FT%TZ)" > {lease_q}.tmp && mv -f {lease_q}.tmp {lease_q}'
+        )
     try:
         _ssh(host, " && ".join(parts), check=False, timeout=15)
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError):
@@ -131,6 +146,8 @@ SSH_OPTS = (
 PID_FILE = ".harness/pod_sync.pid"
 LOG_FILE = ".harness/pod_sync.log"
 STATUS_FILE = "results/.pod_status.json"
+LEASES_DIR = "results/.pod_leases"
+STAGGER_LOCK_FILE = "results/.pod_stagger.lock"
 
 # Markers a live vLLM engine logs once its KV cache has been sized. A staggered
 # launch waits for either marker (or enough free VRAM) before starting a worker.
@@ -398,7 +415,8 @@ def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
                             max_retries: int = 2,
                             stall_timeout_sec: int = 1200,
                             grace_on_error_sec: int = 0,
-                            profile: str = 'gpu-foundry') -> str:
+                            profile: str = 'gpu-foundry',
+                            session: str = "default") -> str:
     """Render the remote bash supervisor used by :func:`launch`.
 
     The supervisor owns ``results/.pod_status.json`` (atomic ``tmp`` + ``mv``
@@ -413,26 +431,85 @@ def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
     marker_re = "|".join(ENGINE_MARKERS)
     checkpoint_hook = on_checkpoint or "true"
     max_attempts = max_retries + 1
-    if forbid_gpu or stagger_vram_mib <= 0:
+    safe_session = _sanitize_session_name(session)
+    cpu_util_assign = (
+        'MAXUTIL=$(ps -Ao pid=,pgid=,%cpu= 2>/dev/null | '
+        'awk -v g="$WORKER_PID" \'$1 == g || $2 == g {s += $3} END {printf "%d", s+0}\' )'
+    )
+    if forbid_gpu:
         stagger_block = ""
-        maxutil_block = "MAXUTIL=0"
+        maxutil_block = cpu_util_assign
     else:
-        stagger_block = f"""i=0
-while [ $i -lt 60 ]; do
-  free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)
-  if [ -z "$free" ]; then break; fi
-  if [ "$free" -ge {stagger_vram_mib} ]; then break; fi
-  if grep -qE '{marker_re}' results/vllm.log 2>/dev/null; then break; fi
-  sleep 10
-  i=$((i + 1))
-done
-"""
-        maxutil_block = ('MAXUTIL=$(nvidia-smi --query-gpu=utilization.gpu '
-                         '--format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)\n'
-                         '      MAXUTIL=${MAXUTIL:-0}')
+        markers_repr = repr(tuple(ENGINE_MARKERS))
+        stagger_block = "" if stagger_vram_mib <= 0 else f'''STAGGER_POLL_SEC="${{HARNESS_STAGGER_POLL_SEC:-10}}"
+python3 - {stagger_vram_mib} "$STAGGER_POLL_SEC" {STAGGER_LOCK_FILE} results/vllm.log <<'PYSTAGGER'
+import fcntl, os, sys, time
+need = int(sys.argv[1]); poll = float(sys.argv[2])
+lock_path, vllm_log = sys.argv[3], sys.argv[4]
+markers = {markers_repr}
+fd = open(lock_path, "w")
+fcntl.flock(fd, fcntl.LOCK_EX)
+try:
+    seen_marker = False
+    for _ in range(60):
+        out = os.popen("nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits 2>/dev/null").read()
+        vals = [int(x.strip()) for x in out.splitlines() if x.strip().isdigit()]
+        if not vals or max(vals) >= need:
+            break
+        try:
+            data = open(vllm_log, errors="ignore").read()
+        except OSError:
+            data = ""
+        if any(m in data for m in markers):
+            seen_marker = True
+            break
+        time.sleep(poll)
+    if seen_marker:
+        time.sleep(1)
+finally:
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    fd.close()
+PYSTAGGER
+'''
+        maxutil_block = (
+            'if command -v nvidia-smi >/dev/null 2>&1; then\n'
+            '        MAXUTIL=$(nvidia-smi --query-gpu=utilization.gpu '
+            '--format=csv,noheader,nounits 2>/dev/null | sort -n | tail -1)\n'
+            '        case "$MAXUTIL" in \'\'|*[!0-9]*) MAXUTIL="" ;; esac\n'
+            '      else MAXUTIL=""; fi\n'
+            '      if [ -z "$MAXUTIL" ]; then\n'
+            f'        {cpu_util_assign}\n'
+            '      fi'
+        )
     return f"""cd {shlex.quote(workdir)} || exit 1
 export PYTHONUNBUFFERED=1 UV_NO_SYNC=1 SKIP_UV_SYNC=1
-mkdir -p results results/logs
+mkdir -p results results/logs {LEASES_DIR}
+USAGE_FILE_PATH="{USAGE_FILE}"
+GPU_SKU="cpu_only"
+GPU_COUNT=0
+if [ "{'true' if forbid_gpu else 'false'}" = "false" ] && command -v nvidia-smi >/dev/null 2>&1; then
+  GPU_LINES=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | sed '/^[[:space:]]*$/d')
+  if [ -n "$GPU_LINES" ]; then
+    GPU_COUNT=$(printf '%s\\n' "$GPU_LINES" | wc -l | tr -d '[:space:]')
+    GPU_SKU=$(printf '%s\\n' "$GPU_LINES" | head -1 | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/"//g; s/\\\\//g')
+  fi
+fi
+case "${{POD_IS_SPOT:-}}" in 1|true|TRUE|yes|YES) IS_SPOT=true ;; *) IS_SPOT=false ;; esac
+DISK_GIB=0
+if [ -n "${{POD_DISK_GIB:-}}" ]; then
+  DISK_GIB="$POD_DISK_GIB"
+else
+  DISK_USED_KB=$(df -Pk . 2>/dev/null | awk 'NR==2 {{print $3}}')
+  case "$DISK_USED_KB" in ''|*[!0-9]*) DISK_USED_KB=0 ;; esac
+  DISK_GIB=$(awk -v kb="$DISK_USED_KB" 'BEGIN {{printf "%.6f", kb / 1048576.0}}')
+fi
+EGRESS_GIB="${{POD_EGRESS_GIB:-0}}"
+STARTED_EPOCH=$(date +%s)
+ACTIVE_SECONDS=0
+IDLE_SECONDS=0
+PEAK_UTIL=0
+LAST_TICK_EPOCH=$STARTED_EPOCH
+SUPERVISOR_POLL_SEC="${{HARNESS_SUPERVISOR_POLL_SEC:-15}}"
 if [ -s results/worker.log ]; then
   cp -f results/worker.log "results/logs/worker_$(date -u +%Y%m%dT%H%M%SZ).log" 2>/dev/null || true
 fi
@@ -449,22 +526,38 @@ GRACE_UNTIL=null
 LAST_PROGRESS_EPOCH=$(date +%s)
 LAST_PROGRESS_AT="$STARTED_AT"
 LAST_BYTES=0
+file_size() {{
+  stat -c %s "$1" 2>/dev/null || stat -f %z "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null || echo 0
+}}
 log_size() {{
   local live s2
   live=$(ls -t results/external_evals/*/raw/*/lm_eval_live.log results/external_evals/*/raw/*/*/lm_eval_live.log 2>/dev/null | head -1)
   s2=0
-  if [ -n "$live" ]; then s2=$(stat -c %s "$live" 2>/dev/null || echo 0); fi
-  echo $(( $(stat -c %s results/worker.log 2>/dev/null || echo 0) + s2 ))
+  if [ -n "$live" ]; then s2=$(file_size "$live"); fi
+  echo $(( $(file_size results/worker.log) + s2 ))
 }}
 emit() {{
-  local now
+  local now payload
   now=$(date -u +%FT%TZ)
-  printf '{{"status": "%s", "attempt": %s, "max_attempts": %s, "supervisor_pid": %s, "worker_pgid": %s, "started_at": "%s", "updated_at": "%s", "log_bytes": %s, "last_progress_at": "%s", "last_exit_code": %s, "grace_until": %s}}\\n' \\
+  payload=$(printf '{{"status": "%s", "session": "{safe_session}", "profile": "{profile}", "attempt": %s, "max_attempts": %s, "supervisor_pid": %s, "worker_pgid": %s, "started_at": "%s", "updated_at": "%s", "log_bytes": %s, "last_progress_at": "%s", "last_exit_code": %s, "grace_until": %s}}' \\
     "$1" "${{ATTEMPT:-1}}" "$MAX_ATTEMPTS" "$SUPERVISOR_PID" \\
     "${{WORKER_PGID:-null}}" "$STARTED_AT" "$now" "$(log_size)" \\
     "${{LAST_PROGRESS_AT:-$now}}" "${{LAST_EXIT_CODE:-null}}" \\
-    "${{GRACE_UNTIL:-null}}" \\
-    > {STATUS_FILE}.tmp 2>/dev/null && mv -f {STATUS_FILE}.tmp {STATUS_FILE}
+    "${{GRACE_UNTIL:-null}}")
+  printf '%s\\n' "$payload" > {STATUS_FILE}.$$.tmp 2>/dev/null && mv -f {STATUS_FILE}.$$.tmp {STATUS_FILE}
+  printf '%s\\n' "$payload" > {LEASES_DIR}/{safe_session}.json.$$.tmp 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.json.$$.tmp {LEASES_DIR}/{safe_session}.json
+  emit_usage "$1"
+}}
+emit_usage() {{
+  local now_s wall_sec disk_gib_hours usage_payload
+  now_s=$(date +%s)
+  wall_sec=$((now_s - STARTED_EPOCH))
+  if [ "$wall_sec" -lt 0 ]; then wall_sec=0; fi
+  disk_gib_hours=$(awk -v d="$DISK_GIB" -v w="$wall_sec" 'BEGIN {{printf "%.6f", d * (w / 3600.0)}}')
+  usage_payload=$(printf '{{"schema": "retem.pod_usage.v1", "session": "{safe_session}", "profile": "{profile}", "status": "%s", "gpu_sku": "%s", "gpu_count": %s, "is_spot": %s, "wall_seconds": %s, "active_gpu_seconds": %s, "idle_gpu_seconds": %s, "peak_util_pct": %s, "disk_gib": %s, "disk_gib_hours": %s, "egress_gib": %s, "started_at": "%s", "updated_at": "%s"}}' \\
+    "$1" "$GPU_SKU" "$GPU_COUNT" "$IS_SPOT" "$wall_sec" "$ACTIVE_SECONDS" "$IDLE_SECONDS" "$PEAK_UTIL" "$DISK_GIB" "$disk_gib_hours" "$EGRESS_GIB" "$STARTED_AT" "$(date -u +%FT%TZ)")
+  printf '%s\\n' "$usage_payload" > "$USAGE_FILE_PATH.$$.tmp" 2>/dev/null && mv -f "$USAGE_FILE_PATH.$$.tmp" "$USAGE_FILE_PATH"
+  printf '%s\\n' "$usage_payload" > {LEASES_DIR}/{safe_session}.usage.json.$$.tmp 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.usage.json.$$.tmp {LEASES_DIR}/{safe_session}.usage.json
 }}
 terminal_error() {{
   if [ "{grace_on_error_sec}" -gt 0 ] 2>/dev/null; then
@@ -487,23 +580,40 @@ while true; do
   LAST_BYTES=0
   emit RUNNING
   printf '\\n[supervisor] === attempt %d/%d START %s ===\\n' "$ATTEMPT" "$MAX_ATTEMPTS" "$(date -u +%FT%TZ)" >> results/worker.log
-  setsid {worker} >> results/worker.log 2>&1 &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid {worker} >> results/worker.log 2>&1 &
+  else
+    python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' {worker} >> results/worker.log 2>&1 &
+  fi
   WORKER_PID=$!
   WORKER_PGID=$WORKER_PID
   STALL_KILLED=0
   # stall breaker: kill the whole worker process group when the log stops
   # growing while every GPU is idle, then treat the attempt as rc=124.
   while kill -0 "$WORKER_PID" 2>/dev/null; do
-    sleep 15
+    sleep "$SUPERVISOR_POLL_SEC"
+    kill -0 "$WORKER_PID" 2>/dev/null || break
     NEW_BYTES=$(log_size)
     if [ "$NEW_BYTES" -gt "$LAST_BYTES" ]; then
       LAST_BYTES=$NEW_BYTES
       LAST_PROGRESS_EPOCH=$(date +%s)
       LAST_PROGRESS_AT=$(date -u +%FT%TZ)
     fi
+    {maxutil_block}
+    NOW_TICK=$(date +%s)
+    DELTA=$((NOW_TICK - LAST_TICK_EPOCH))
+    if [ "$DELTA" -lt 0 ]; then DELTA=0; fi
+    LAST_TICK_EPOCH=$NOW_TICK
+    if [ -n "$MAXUTIL" ] && [ "$MAXUTIL" -ge 5 ]; then
+      ACTIVE_SECONDS=$((ACTIVE_SECONDS + DELTA))
+    else
+      IDLE_SECONDS=$((IDLE_SECONDS + DELTA))
+    fi
+    if [ -n "$MAXUTIL" ] && [ "$MAXUTIL" -gt "$PEAK_UTIL" ]; then
+      PEAK_UTIL=$MAXUTIL
+    fi
     if [ "{stall_timeout_sec}" -gt 0 ] 2>/dev/null; then
       AGE=$(( $(date +%s) - LAST_PROGRESS_EPOCH ))
-      {maxutil_block}
       if [ "$AGE" -ge {stall_timeout_sec} ] && [ "$MAXUTIL" -lt 2 ]; then
         {{
           printf '\\n[supervisor] STALL DETECTED at %s (no log progress for %ds, gpu_util=%s%%)\\n' "$(date -u +%FT%TZ)" "$AGE" "$MAXUTIL"
@@ -581,6 +691,7 @@ def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
         stall_timeout_sec=stall_timeout_sec,
         grace_on_error_sec=grace_on_error_sec,
         profile=profile,
+        session=session,
     )
     quoted_session = shlex.quote(session)
     launch_cmd = (
@@ -673,8 +784,17 @@ def wait(host: str, workdir: str, *, max_wait_sec: int = 180,
     idle_gpu_polls = 0
     last_log_bytes: int | None = None
     wdir_q = shlex.quote(workdir)
+    if session:
+        lease_rel = f"{LEASES_DIR}/{_sanitize_session_name(session)}.json"
+        status_read = (
+            f"if [ -f {wdir_q}/{lease_rel} ]; then cat {wdir_q}/{lease_rel}; "
+            f"else cat {wdir_q}/{STATUS_FILE}; fi 2>/dev/null; "
+        )
+    else:
+        status_read = f"cat {wdir_q}/{STATUS_FILE} 2>/dev/null; "
     probe_cmd = (
-        f"cat {wdir_q}/{STATUS_FILE} 2>/dev/null; "
+        status_read
+        +
         f"printf '\\n__HARNESS_META__\\n'; "
         + ("true; " if cfg['forbid_gpu'] else
            f"nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total "

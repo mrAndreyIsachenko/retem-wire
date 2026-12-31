@@ -1060,6 +1060,152 @@ def _extract_tokens(tokens: object) -> tuple[int, int]:
     return prompt, completion
 
 
+def _load_pod_usage_json(path: Path) -> dict | None:
+    try:
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def load_pod_usage_record(source: dict | str | Path | None) -> dict | None:
+    """Load raw pod usage units from a dict, JSON file, or workdir/results dir."""
+    if source is None:
+        return None
+    if isinstance(source, dict):
+        return dict(source)
+    path = Path(source)
+    if path.is_file():
+        return _load_pod_usage_json(path)
+    if not path.is_dir():
+        return None
+    for lease_dir in (path / 'results' / '.pod_leases', path / '.pod_leases'):
+        if lease_dir.is_dir():
+            usage_files = sorted(lease_dir.glob('*.usage.json'))
+            if usage_files:
+                records = [
+                    rec for rec in (_load_pod_usage_json(f) for f in usage_files)
+                    if rec is not None
+                ]
+                if not records:
+                    continue
+                def _num(key):
+                    vals = []
+                    for rec in records:
+                        v = rec.get(key)
+                        if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0:
+                            vals.append(float(v))
+                    return vals
+                sku = next((str(r.get('gpu_sku')) for r in records
+                            if r.get('gpu_sku')), 'cpu_only')
+                aggregate = {
+                    'schema': 'retem.pod_usage.v1',
+                    'sessions': len(records),
+                    'gpu_sku': sku,
+                    'gpu_count': int(max(_num('gpu_count') or [0])),
+                    'is_spot': any(bool(r.get('is_spot')) for r in records),
+                    'wall_seconds': max(_num('wall_seconds') or [0.0]),
+                    'active_gpu_seconds': math.fsum(_num('active_gpu_seconds')),
+                    'idle_gpu_seconds': math.fsum(_num('idle_gpu_seconds')),
+                    'peak_util_pct': max(_num('peak_util_pct') or [0.0]),
+                    'disk_gib': max(_num('disk_gib') or [0.0]),
+                    'disk_gib_hours': math.fsum(_num('disk_gib_hours')),
+                    'egress_gib': math.fsum(_num('egress_gib')),
+                }
+                return aggregate
+    for candidate in (path / 'results' / '.pod_usage.json',
+                      path / '.pod_usage.json',
+                      path / 'pod_usage.json'):
+        if candidate.is_file():
+            record = _load_pod_usage_json(candidate)
+            if record is not None:
+                return record
+    return None
+
+
+def resolve_pod_billing(usage: dict, rate_table: dict | str | Path | None = None) -> dict:
+    """Resolve raw physical pod usage units into itemized USD costs."""
+    if isinstance(rate_table, (str, Path)):
+        try:
+            table = json.loads(Path(rate_table).read_text())
+        except (OSError, ValueError):
+            table = {}
+    elif isinstance(rate_table, dict):
+        table = rate_table
+    else:
+        table = {}
+    if not isinstance(table, dict):
+        table = {}
+
+    gpu_sku = str(usage.get('gpu_sku') or 'cpu_only')
+    gpu_count = int(number(usage.get('gpu_count') or 0, 'gpu_count'))
+    is_spot = bool(usage.get('is_spot'))
+    wall_seconds = float(number(usage.get('wall_seconds') or 0.0, 'wall_seconds'))
+    active_gpu_seconds = float(number(usage.get('active_gpu_seconds') or 0.0, 'active_gpu_seconds'))
+    idle_gpu_seconds = float(number(usage.get('idle_gpu_seconds') or 0.0, 'idle_gpu_seconds'))
+    disk_gib = float(number(usage.get('disk_gib') or 0.0, 'disk_gib'))
+    egress_gib = float(number(usage.get('egress_gib') or 0.0, 'egress_gib'))
+
+    rates = table.get('gpu_hourly_usd')
+    rate_entry = None
+    if isinstance(rates, dict):
+        if gpu_sku in rates:
+            rate_entry = rates[gpu_sku]
+        else:
+            sku_lower = gpu_sku.lower()
+            matches = [k for k in rates if isinstance(k, str) and k.lower() in sku_lower]
+            if matches:
+                rate_entry = rates[max(matches, key=len)]
+    unit_hourly_rate = 0.0
+    if isinstance(rate_entry, dict):
+        if is_spot:
+            raw_rate = rate_entry.get('spot', rate_entry.get('on_demand', 0.0))
+        else:
+            raw_rate = rate_entry.get('on_demand', rate_entry.get('spot', 0.0))
+        unit_hourly_rate = float(number(raw_rate or 0.0, 'unit_hourly_rate'))
+    elif isinstance(rate_entry, (int, float)):
+        unit_hourly_rate = float(number(rate_entry, 'unit_hourly_rate'))
+
+    disk_gib_month_usd = float(number(table.get('disk_gib_month_usd') or 0.0, 'disk_gib_month_usd'))
+    egress_gib_usd = float(number(table.get('egress_gib_usd') or 0.0, 'egress_gib_usd'))
+
+    units = gpu_count if gpu_count > 0 else 1
+    active_unit_hours = round((active_gpu_seconds / 3600.0) * units, 6)
+    idle_unit_hours = round((idle_gpu_seconds / 3600.0) * units, 6)
+    billed_unit_hours = round((wall_seconds / 3600.0) * units, 6)
+    utilization_efficiency = round(active_gpu_seconds / wall_seconds, 6) if wall_seconds > 0 else 0.0
+    disk_gib_hours = round(disk_gib * (wall_seconds / 3600.0), 6)
+    compute_active_cost = round(active_unit_hours * unit_hourly_rate, 6)
+    compute_idle_waste = round(idle_unit_hours * unit_hourly_rate, 6)
+    compute_billed_cost = round(billed_unit_hours * unit_hourly_rate, 6)
+    storage_cost = round(disk_gib_hours * (disk_gib_month_usd / 730.0), 6)
+    egress_cost = round(egress_gib * egress_gib_usd, 6)
+    infra_total = round(compute_billed_cost + storage_cost + egress_cost, 6)
+    return {
+        'gpu_sku': gpu_sku,
+        'gpu_count': gpu_count,
+        'is_spot': is_spot,
+        'unit_hourly_rate_usd': round(unit_hourly_rate, 6),
+        'wall_seconds': wall_seconds,
+        'active_gpu_seconds': active_gpu_seconds,
+        'idle_gpu_seconds': idle_gpu_seconds,
+        'units': units,
+        'active_unit_hours': active_unit_hours,
+        'idle_unit_hours': idle_unit_hours,
+        'billed_unit_hours': billed_unit_hours,
+        'utilization_efficiency': utilization_efficiency,
+        'disk_gib': disk_gib,
+        'disk_gib_hours': disk_gib_hours,
+        'egress_gib': egress_gib,
+        'compute_active_cost_usd': compute_active_cost,
+        'compute_idle_waste_usd': compute_idle_waste,
+        'compute_billed_cost_usd': compute_billed_cost,
+        'storage_cost_usd': storage_cost,
+        'egress_cost_usd': egress_cost,
+        'infra_total_cost_usd': infra_total,
+    }
+
+
 def export_sml_cost_manifest(
     run_dir: str | Path,
     output_path: str | Path | None = None,
@@ -1071,6 +1217,8 @@ def export_sml_cost_manifest(
     price_as_of: str = '2026-11-20',
     billed_instance_seconds: float | None = None,
     estimated_pre_run_cost_usd: float = 0.0,
+    pod_usage: dict | str | Path | None = None,
+    rate_table: dict | str | Path | None = None,
 ) -> dict:
     """Export a Small Model Lab CostRecord manifest from a harness run directory."""
     run_path = Path(run_dir)
@@ -1190,17 +1338,46 @@ def export_sml_cost_manifest(
                 api_cost_raw = 0.0
 
     api_cost_usd = round(api_cost_raw, 6)
+
+    loaded_usage = (load_pod_usage_record(pod_usage) if pod_usage is not None
+                    else load_pod_usage_record(run_path))
+    pod_billing = None
+    if loaded_usage is not None:
+        pod_billing = resolve_pod_billing(loaded_usage, rate_table)
+        if hardware_name == 'local_or_openrouter':
+            hardware_name = pod_billing['gpu_sku']
+        if pod_billing['gpu_count'] > 0 and int(num_gpus) == 1:
+            num_gpus = pod_billing['gpu_count']
+        if hourly_rate == 0.0:
+            hourly_rate = pod_billing['unit_hourly_rate_usd']
+        if billed_instance_seconds is None and pod_billing['wall_seconds'] > 0:
+            billed_instance_seconds = pod_billing['wall_seconds']
+
     compute_cost_usd = round(gpu_h * hourly_rate, 6)
-    total_cost_usd = round(compute_cost_usd + api_cost_usd, 6)
+    storage_cost = pod_billing['storage_cost_usd'] if pod_billing else 0.0
+    egress_cost = pod_billing['egress_cost_usd'] if pod_billing else 0.0
+    idle_waste = pod_billing['compute_idle_waste_usd'] if pod_billing else 0.0
+    if pod_billing:
+        compute_cost_usd = pod_billing['compute_billed_cost_usd']
+        total_cost_usd = round(compute_cost_usd + api_cost_usd + storage_cost + egress_cost, 6)
+    else:
+        total_cost_usd = round(compute_cost_usd + api_cost_usd, 6)
 
     num_gpus_int = int(num_gpus)
     active_sec = wall_clock_seconds
     billed_sec = float(billed_instance_seconds) if billed_instance_seconds is not None else wall_clock_seconds
     active_gpu_h = gpu_h if gpu_h > 0 else round((active_sec / 3600.0) * num_gpus_int, 6)
     billed_gpu_h = gpu_h if (gpu_h > 0 and billed_instance_seconds is None) else round((billed_sec / 3600.0) * num_gpus_int, 6)
+    if pod_billing:
+        active_gpu_h = pod_billing['active_unit_hours']
+        billed_gpu_h = pod_billing['billed_unit_hours']
     infra_overhead = round(max(0.0, billed_sec - active_sec) / billed_sec, 6) if billed_sec > 0 else 0.0
-    active_cost = round(compute_cost_usd + api_cost_usd, 6)
-    billed_cost = round(billed_gpu_h * hourly_rate + api_cost_usd, 6)
+    if pod_billing:
+        active_cost = round(pod_billing['compute_active_cost_usd'] + api_cost_usd, 6)
+        billed_cost = round(pod_billing['compute_billed_cost_usd'] + storage_cost + egress_cost + api_cost_usd, 6)
+    else:
+        active_cost = round(compute_cost_usd + api_cost_usd, 6)
+        billed_cost = round(billed_gpu_h * hourly_rate + api_cost_usd, 6)
 
     manifest = {
         'wall_clock_seconds': wall_clock_seconds,
@@ -1226,6 +1403,11 @@ def export_sml_cost_manifest(
         'billed_cost_usd': billed_cost,
         'estimated_pre_run_cost_usd': float(estimated_pre_run_cost_usd),
     }
+    if pod_billing is not None:
+        manifest['storage_cost_usd'] = storage_cost
+        manifest['egress_cost_usd'] = egress_cost
+        manifest['compute_idle_waste_usd'] = idle_waste
+        manifest['pod_usage'] = pod_billing
     if output_path is not None:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
