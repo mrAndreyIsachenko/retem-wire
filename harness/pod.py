@@ -544,8 +544,8 @@ emit() {{
     "${{WORKER_PGID:-null}}" "$STARTED_AT" "$now" "$(log_size)" \\
     "${{LAST_PROGRESS_AT:-$now}}" "${{LAST_EXIT_CODE:-null}}" \\
     "${{GRACE_UNTIL:-null}}")
-  printf '%s\\n' "$payload" > {STATUS_FILE}.$$.tmp 2>/dev/null && mv -f {STATUS_FILE}.$$.tmp {STATUS_FILE}
-  printf '%s\\n' "$payload" > {LEASES_DIR}/{safe_session}.json.$$.tmp 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.json.$$.tmp {LEASES_DIR}/{safe_session}.json
+  printf '%s\\n' "$payload" > {STATUS_FILE}.tmp.$$ 2>/dev/null && mv -f {STATUS_FILE}.tmp.$$ {STATUS_FILE}
+  printf '%s\\n' "$payload" > {LEASES_DIR}/{safe_session}.json.tmp.$$ 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.json.tmp.$$ {LEASES_DIR}/{safe_session}.json
   emit_usage "$1"
 }}
 emit_usage() {{
@@ -556,8 +556,8 @@ emit_usage() {{
   disk_gib_hours=$(awk -v d="$DISK_GIB" -v w="$wall_sec" 'BEGIN {{printf "%.6f", d * (w / 3600.0)}}')
   usage_payload=$(printf '{{"schema": "retem.pod_usage.v1", "session": "{safe_session}", "profile": "{profile}", "status": "%s", "gpu_sku": "%s", "gpu_count": %s, "is_spot": %s, "wall_seconds": %s, "active_gpu_seconds": %s, "idle_gpu_seconds": %s, "peak_util_pct": %s, "disk_gib": %s, "disk_gib_hours": %s, "egress_gib": %s, "started_at": "%s", "updated_at": "%s"}}' \\
     "$1" "$GPU_SKU" "$GPU_COUNT" "$IS_SPOT" "$wall_sec" "$ACTIVE_SECONDS" "$IDLE_SECONDS" "$PEAK_UTIL" "$DISK_GIB" "$disk_gib_hours" "$EGRESS_GIB" "$STARTED_AT" "$(date -u +%FT%TZ)")
-  printf '%s\\n' "$usage_payload" > "$USAGE_FILE_PATH.$$.tmp" 2>/dev/null && mv -f "$USAGE_FILE_PATH.$$.tmp" "$USAGE_FILE_PATH"
-  printf '%s\\n' "$usage_payload" > {LEASES_DIR}/{safe_session}.usage.json.$$.tmp 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.usage.json.$$.tmp {LEASES_DIR}/{safe_session}.usage.json
+  printf '%s\\n' "$usage_payload" > "$USAGE_FILE_PATH.tmp.$$" 2>/dev/null && mv -f "$USAGE_FILE_PATH.tmp.$$" "$USAGE_FILE_PATH"
+  printf '%s\\n' "$usage_payload" > {LEASES_DIR}/{safe_session}.usage.json.tmp.$$ 2>/dev/null && mv -f {LEASES_DIR}/{safe_session}.usage.json.tmp.$$ {LEASES_DIR}/{safe_session}.usage.json
 }}
 terminal_error() {{
   if [ "{grace_on_error_sec}" -gt 0 ] 2>/dev/null; then
