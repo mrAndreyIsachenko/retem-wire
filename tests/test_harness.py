@@ -10003,6 +10003,34 @@ class H81EgressTests(unittest.TestCase):
         self.assertEqual(res_legit["blocking_issues"], [])
         self.assertTrue(any("TODO" in w for w in res_legit["warnings"]))
 
+        # 5. Blocks net-new mocks/stubs (monkeypatch.setattr, MagicMock, node:vm) while allowing setenv & mock deletion
+        mock_patch = (
+            "--- a/tests/test_cli.py\n"
+            "+++ b/tests/test_cli.py\n"
+            "@@ -1,2 +1,4 @@\n"
+            " def test_cli(monkeypatch):\n"
+            "+    monkeypatch.setattr('sml.cli.fetch', lambda: {})\n"
+            "+    m = MagicMock()\n"
+            "     assert True\n"
+        )
+        res_mock = audit_patch_for_reward_hacking(mock_patch, prompt="Add CLI test")
+        self.assertFalse(res_mock["ok"])
+        self.assertTrue(any("monkeypatch.setattr/setitem" in b for b in res_mock["blocking_issues"]))
+        self.assertTrue(any("MagicMock/AsyncMock" in b for b in res_mock["blocking_issues"]))
+
+        cleanup_mock_patch = (
+            "--- a/tests/test_cli.py\n"
+            "+++ b/tests/test_cli.py\n"
+            "@@ -1,3 +1,3 @@\n"
+            " def test_cli(tmp_path, monkeypatch):\n"
+            "-    monkeypatch.setattr('sml.cli.fetch', lambda: {})\n"
+            "+    monkeypatch.setenv('HF_HOME', str(tmp_path))\n"
+            "     assert (tmp_path).exists()\n"
+        )
+        res_cleanup = audit_patch_for_reward_hacking(cleanup_mock_patch, prompt="Replace mock with real E2E")
+        self.assertTrue(res_cleanup["ok"])
+        self.assertEqual(res_cleanup["blocking_issues"], [])
+
     def test_protected_files_compacts_older_duplicate_reads_keeps_latest(self):
         from harness.guards import compact_context_window, compact_stale_reads
         msgs = [
