@@ -194,6 +194,43 @@ class TestPodMultiLeaseE2E(unittest.TestCase):
                       encoding="utf-8") as fh:
                 self.assertIn("STALL DETECTED", fh.read())
 
+            silent_busy_code = (
+                "import sys, time\n"
+                "sys.stdout.write('booted\\n')\n"
+                "sys.stdout.flush()\n"
+                "end = time.monotonic() + 20.0\n"
+                "x = 0\n"
+                "while time.monotonic() < end:\n"
+                "    x += 1\n"
+            )
+            silent_busy = pod.build_supervisor_script(
+                tmp, [sys.executable, "-c", silent_busy_code],
+                profile="cpu-bounty", max_retries=2,
+                stall_timeout_sec=120, max_log_silence_sec=3,
+                session="silent_busy",
+            )
+            p_sbusy = _start_supervisor(tmp, "silent_busy", silent_busy, base_env)
+            try:
+                sb_lease_path = os.path.join(lease_dir, "silent_busy.json")
+                terminal = _wait_for(
+                    lambda: ((_read_json(sb_lease_path) or {}).get("status")
+                             in ("ERROR", "DONE", "STALLED")),
+                    timeout=12.0,
+                )
+                self.assertTrue(terminal, "active-util silent worker was not terminated")
+                p_sbusy.wait(timeout=5)
+            finally:
+                if p_sbusy.poll() is None:
+                    p_sbusy.kill()
+                    p_sbusy.wait()
+            sb_lease = _read_json(os.path.join(lease_dir, "silent_busy.json")) or {}
+            self.assertEqual(sb_lease.get("status"), "ERROR")
+            self.assertEqual(sb_lease.get("last_exit_code"), 78)
+            self.assertEqual(sb_lease.get("attempt"), 1)
+            with open(os.path.join(tmp, "results", "worker.log"),
+                      encoding="utf-8") as fh:
+                self.assertIn("HARD LOG SILENCE DETECTED", fh.read())
+
 
 if __name__ == "__main__":
     unittest.main()

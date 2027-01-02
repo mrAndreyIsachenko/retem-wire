@@ -414,6 +414,7 @@ def build_supervisor_script(workdir: str, worker_cmd: list[str], *,
                             on_checkpoint: str | None = None,
                             max_retries: int = 2,
                             stall_timeout_sec: int = 1200,
+                            max_log_silence_sec: int = 900,
                             grace_on_error_sec: int = 0,
                             profile: str = 'gpu-foundry',
                             session: str = "default") -> str:
@@ -588,6 +589,7 @@ while true; do
   WORKER_PID=$!
   WORKER_PGID=$WORKER_PID
   STALL_KILLED=0
+  HARD_SILENCE_KILLED=0
   # stall breaker: kill the whole worker process group when the log stops
   # growing while every GPU is idle, then treat the attempt as rc=124.
   while kill -0 "$WORKER_PID" 2>/dev/null; do
@@ -614,6 +616,20 @@ while true; do
     if [ -n "$MAXUTIL" ] && [ "$MAXUTIL" -gt "$PEAK_UTIL" ]; then
       PEAK_UTIL=$MAXUTIL
     fi
+    if [ "{max_log_silence_sec}" -gt 0 ] 2>/dev/null; then
+      AGE=$(( $(date +%s) - LAST_PROGRESS_EPOCH ))
+      if [ "$AGE" -ge {max_log_silence_sec} ]; then
+        {{
+          printf '\\n[supervisor] HARD LOG SILENCE DETECTED at %s (no log progress for %ds >= %ds, util=%s%%)\\n' "$(date -u +%FT%TZ)" "$AGE" "{max_log_silence_sec}" "$MAXUTIL"
+          ps -eo pid,pgid,stat,rss,pcpu,args
+        }} >> results/worker.log 2>&1
+        kill -TERM -"$WORKER_PID" 2>/dev/null
+        sleep 2
+        kill -KILL -"$WORKER_PID" 2>/dev/null
+        HARD_SILENCE_KILLED=1
+        break
+      fi
+    fi
     if [ "{stall_timeout_sec}" -gt 0 ] 2>/dev/null; then
       AGE=$(( $(date +%s) - LAST_PROGRESS_EPOCH ))
       if [ "$AGE" -ge {stall_timeout_sec} ] && [ "$MAXUTIL" -lt 2 ]; then
@@ -632,7 +648,9 @@ while true; do
     fi
     emit RUNNING
   done
-  if [ "$STALL_KILLED" -eq 1 ]; then
+  if [ "$HARD_SILENCE_KILLED" -eq 1 ]; then
+    RC={DETERMINISTIC_EXIT_CODES[1]}
+  elif [ "$STALL_KILLED" -eq 1 ]; then
     RC=124
   else
     wait "$WORKER_PID" 2>/dev/null
@@ -664,6 +682,7 @@ done
 def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
            stagger_vram_mib: int = 6144, on_checkpoint: str | None = None,
            max_retries: int = 2, stall_timeout_sec: int = 1200,
+           max_log_silence_sec: int = 900,
            grace_on_error_sec: int = 0,
            profile: str = 'gpu-foundry') -> int:
     """Launch a supervised worker in tmux on the pod with VRAM stagger gating."""
@@ -691,6 +710,7 @@ def launch(host: str, workdir: str, session: str, worker_cmd: list[str], *,
         on_checkpoint=on_checkpoint,
         max_retries=max_retries,
         stall_timeout_sec=stall_timeout_sec,
+        max_log_silence_sec=max_log_silence_sec,
         grace_on_error_sec=grace_on_error_sec,
         profile=profile,
         session=session,

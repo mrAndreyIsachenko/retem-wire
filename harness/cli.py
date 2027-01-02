@@ -883,6 +883,8 @@ def _run_pod_launch(args: argparse.Namespace) -> int:
         worker = worker[1:]
     profile = getattr(args, "sub_profile", None) or getattr(args, "profile", None) or "gpu-foundry"
     kwargs = {"profile": profile} if profile != "gpu-foundry" else {}
+    if getattr(args, "max_log_silence_sec", 900) != 900:
+        kwargs["max_log_silence_sec"] = args.max_log_silence_sec
     return pod.launch(
         args.host,
         args.workdir,
@@ -1384,6 +1386,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--stall-timeout-sec", type=int, default=1200,
         help="kill worker when no log progress and GPU util < 2%% for this "
              "long; 0 disables (default: %(default)s)",
+    )
+    pod_launch.add_argument(
+        "--max-log-silence-sec", type=int, default=900,
+        help="unconditionally abort worker (exit 78, 0 retries) when log stops "
+             "growing for this long regardless of GPU/CPU util; 0 disables (default: %(default)s)",
     )
     pod_launch.add_argument(
         "--grace-on-error-sec", type=int, default=0,
